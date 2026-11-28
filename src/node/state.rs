@@ -137,11 +137,12 @@ impl NodeState {
 
         // Drop obsolete kv_store entries from prior versions. self_info/
         // device_info/battery_info used to be JSON; identity.* was a SHA256
-        // pseudo-keypair that no longer exists.
+        // pseudo-keypair that no longer exists. battery_info_raw was a cached
+        // BATTERY reply; GET_BATTERY now always reaches the radio.
         sqlx::query(
             "DELETE FROM kv_store WHERE key IN \
              ('self_info', 'device_info', 'battery_info', \
-              'identity.seed', 'identity.pk')",
+              'battery_info_raw', 'identity.seed', 'identity.pk')",
         )
         .execute(&self.pool)
         .await?;

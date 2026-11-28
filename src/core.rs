@@ -208,7 +208,6 @@ fn cache_served_command(cmd_code: u8) -> bool {
         cmd_code,
         0x01    // APP_START     -> SELF_INFO
         | 0x04  // GET_CONTACTS  -> contacts table
-        | 0x14  // GET_BATTERY
         | 0x16  // DEVICE_QUERY  -> DEVICE_INFO
         | 0x1F // GET_CHANNEL
     )
@@ -301,7 +300,6 @@ pub struct Core {
     state: Arc<NodeState>,
     self_info_raw: Option<Vec<u8>>,
     device_info_raw: Option<Vec<u8>>,
-    battery_info_raw: Option<Vec<u8>>,
     radio_pubkey: Option<[u8; 32]>,
     radio_name: Option<String>,
     max_channels: u8,
@@ -354,7 +352,6 @@ impl Core {
             state: Arc::new(state),
             self_info_raw: None,
             device_info_raw: None,
-            battery_info_raw: None,
             radio_pubkey: None,
             radio_name: None,
             max_channels: 40,
@@ -414,12 +411,6 @@ impl Core {
             tracing::info!("restored DEVICE_INFO blob from kv_store");
             self.extract_max_channels(&blob);
             self.device_info_raw = Some(blob);
-        }
-        if self.battery_info_raw.is_none()
-            && let Ok(Some(blob)) = self.state.kv_get("battery_info_raw").await
-        {
-            tracing::info!("restored BATTERY blob from kv_store");
-            self.battery_info_raw = Some(blob);
         }
 
         let frontend_addrs = self
@@ -903,12 +894,6 @@ impl Core {
                     return true;
                 }
             }
-            0x14 => {
-                if let Some(ref blob) = self.battery_info_raw {
-                    self.send_to_client(client_id, blob.clone());
-                    return true;
-                }
-            }
             0x04 => {
                 if let Ok(contacts) = self.state.get_contacts().await
                     && !contacts.is_empty()
@@ -1020,7 +1005,6 @@ impl Core {
             0x08 | 0x0B | 0x0C | 0x0E | 0x15 | 0x25 | 0x26 | 0x33 | 0x3D | 0x42 => {
                 self.self_info_raw = None;
                 self.device_info_raw = None;
-                self.battery_info_raw = None;
             }
             _ => {}
         }
@@ -1891,11 +1875,6 @@ impl Core {
                 let _ = self.state.kv_set("self_info_raw", &blob).await;
                 self.extract_radio_identity(&blob);
                 self.self_info_raw = Some(blob);
-            }
-            0x0C => {
-                let blob = payload.to_vec();
-                let _ = self.state.kv_set("battery_info_raw", &blob).await;
-                self.battery_info_raw = Some(blob);
             }
             0x0D => {
                 let blob = payload.to_vec();

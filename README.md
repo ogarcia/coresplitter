@@ -25,8 +25,8 @@
 
 Core Splitter speaks the companion protocol on both sides: it connects to a
 physical radio (serial, BLE, or TCP) and serves a TCP interface to multiple
-concurrent companion clients. Contacts, channels, SELF_INFO, DEVICE_INFO and
-BATTERY are cached in SQLite so cold reads don't hit the radio. Every client
+concurrent companion clients. Contacts, channels, SELF_INFO and DEVICE_INFO
+are cached in SQLite so cold reads don't hit the radio. Every client
 sees the same state as the physical radio — the proxy acts as a **faithful
 mirror**.
 
@@ -53,7 +53,7 @@ which does the same for Meshtastic.
    responses never interleave with a real client request.
 2. Opens a TCP server for companion clients to connect to.
 3. Client commands are served from cache when possible (SELF_INFO,
-   DEVICE_INFO, BATTERY, GET_CONTACTS, GET_CHANNEL); the rest are
+   DEVICE_INFO, GET_CONTACTS, GET_CHANNEL); the rest, battery included, are
    serialized through a FIFO queue and forwarded one at a time to the
    radio. The radio's reply is routed back to the originating client.
    A request the radio leaves unanswered for 15 seconds gets ERROR; if
