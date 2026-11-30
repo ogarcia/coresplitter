@@ -8,7 +8,8 @@
 
 *One radio, many companion clients, all seeing the same node.*
 
-[![CI](https://img.shields.io/github/actions/workflow/status/ogarcia/coresplitter/ci.yml?branch=master&style=for-the-badge&label=CI&logo=githubactions&logoColor=white)](https://github.com/ogarcia/coresplitter/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/actions/workflow/status/ogarcia/coresplitter/release.yml?branch=master&style=for-the-badge&label=release&logo=githubactions&logoColor=white)](https://github.com/ogarcia/coresplitter/actions/workflows/release.yml)
+[![Latest version](https://img.shields.io/github/v/release/ogarcia/coresplitter?style=for-the-badge&label=version&color=5b3a9e)](https://github.com/ogarcia/coresplitter/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-5b3a9e?style=for-the-badge)](LICENSE)
 <br>
 [![Rust](https://img.shields.io/badge/Rust-single%20static%20binary-e66100?style=for-the-badge&logo=rust&logoColor=white)](#build)
@@ -123,6 +124,10 @@ which does the same for Meshtastic.
 
 ## Build
 
+Each [release](https://github.com/ogarcia/coresplitter/releases) has
+static binaries for Linux on x86_64 and aarch64, ready to run, without BLE
+support (see [Releases](#releases)). To build it yourself:
+
 The default build excludes BLE support to avoid pulling in system
 dependencies (`dbus-1` headers):
 
@@ -130,7 +135,8 @@ dependencies (`dbus-1` headers):
 cargo build --release
 ```
 
-The binary is at `target/release/coresplitter`.
+The binary is at `target/release/coresplitter`. A build of your own says
+`dev` as its version.
 
 ### BLE support
 
@@ -357,10 +363,12 @@ docker build -t coresplitter -f Containerfile .
 docker run --rm coresplitter --help
 ```
 
-CI compiles static musl binaries for amd64 and arm64 on native runners
-(with a cargo cache) and injects them with `--build-arg BUILDER=prebuilt`,
-publishing a multi-arch image to `ghcr.io/ogarcia/coresplitter`. Base image
-versions live in `versions.env`.
+Each release compiles static musl binaries for amd64 and arm64 on native
+runners (with a cargo cache) and injects them with `--build-arg
+BUILDER=prebuilt`, publishing a multi-arch image to
+`ghcr.io/ogarcia/coresplitter` tagged with its version (`12`), `latest`
+and `master` (an alias of `latest`, kept for those who follow it). Base
+image versions live in `versions.env`.
 
 ### Serial device in a rootless container
 
@@ -378,7 +386,7 @@ As a Quadlet user unit (`~/.config/containers/systemd/coresplitter.container`):
 Description=MeshCore client multiplexer with cache
 
 [Container]
-Image=ghcr.io/ogarcia/coresplitter:master
+Image=ghcr.io/ogarcia/coresplitter:latest
 # The by-id link survives the port coming back as ttyUSB1
 AddDevice=/dev/serial/by-id/your-device-id:/dev/ttyUSB0
 GroupAdd=keep-groups
@@ -402,8 +410,20 @@ can't be opened, run the container as root inside (`User=0` and
 
 ## Releases
 
-Pushing a bare semver tag (`1.2.3`) publishes a GitHub release with static
-binaries for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+Every push to `master` that changes the program is a release: versions are
+a plain number that goes up by one each time (`1`, `2`, `3`…), as
+systemd's. Once the checks pass, CI tags it, publishes a GitHub release
+with static binaries for `x86_64-unknown-linux-musl` and
+`aarch64-unknown-linux-musl` (and their `SHA256SUMS`) and the commits
+since the last one, and pushes its container image. `coresplitter
+--version` says which one a binary is.
+
+The release binaries and the image are built without BLE support, which
+links against the system's D-Bus library: for BLE, build it yourself (see
+[BLE support](#ble-support)).
+
+Pushes that only touch the docs, the tests or the tools make no release.
+One can be made by hand from the Actions tab (*Release*, *Run workflow*).
 
 ## Project status
 

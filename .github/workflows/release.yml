@@ -1,35 +1,104 @@
 name: Release
 
+# Every push to master that changes what goes into the binary is a release:
+# the checks pass, it gets the next version (a plain number, 1, 2, 3…), its
+# static binaries and its image are built, and a GitHub release with them
+# and its commits is published under a tag of that number.
 on:
   push:
-    tags:
-      # Bare semver tags: 1.2.3, 1.2.3-rc.1, etc.
-      - "[0-9]*.[0-9]*.[0-9]*"
-  # Manual trigger to exercise the build without publishing: artifacts land on
-  # the Actions run, and the `release` job is gated to tag pushes only.
+    branches: [master]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Containerfile"
+      - ".dockerignore"
+      - "versions.env"
+  # By hand: a release of master as it is, as the first one, or one that
+  # failed half way.
   workflow_dispatch:
+
+# One release at a time, each in turn, so two never take the same number.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # ── One static musl binary per arch ────────────────────────────────────────
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+
+  # ── The next number, and what changed since the last one ──────────────────
+  version:
+    name: Version
+    needs: checks
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Next version and its notes
+        id: next
+        shell: bash
+        run: |
+          last=$(git tag --list | grep -E '^[0-9]+$' | sort -n | tail -n1 || true)
+          version=$(( ${last:-0} + 1 ))
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            if [ -z "$last" ]; then
+              echo "First numbered release."
+            else
+              git log --no-merges --format='%s' "$last..HEAD" | awk '
+                /^feat(\(.*\))?!?:/ { feat = feat "- " $0 "\n"; next }
+                /^fix(\(.*\))?!?:/  { fix = fix "- " $0 "\n"; next }
+                                    { other = other "- " $0 "\n" }
+                END {
+                  if (feat)  printf "### Features\n\n%s\n", feat
+                  if (fix)   printf "### Fixes\n\n%s\n", fix
+                  if (other) printf "### Other changes\n\n%s\n", other
+                }'
+              echo "**Changes since $last**: ${{ github.server_url }}/${{ github.repository }}/compare/$last...$version"
+            fi
+          } > notes.md
+          cat notes.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 1
+
+  # ── One static musl binary per arch, stamped with the version ─────────────
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.arch }}
+    needs: version
     runs-on: ${{ matrix.os }}
-    # See container.yml: aarch64 musl on the arm runner needs musl-gcc as the
-    # C compiler and linker. Target-scoped, so inert for the x86_64 job.
+    # aarch64 musl on the arm runner is a cross build from its gnu host, so the
+    # cc crate (bundled SQLite) looks for aarch64-linux-musl-gcc, which
+    # musl-tools doesn't ship. Point the C compiler and the linker at musl-gcc.
+    # These vars are target-scoped, so they are inert for the x86_64 job.
     env:
       CC_aarch64_unknown_linux_musl: musl-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CORESPLITTER_VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - arch: amd64
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
             os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
 
@@ -39,53 +108,124 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.arch }}
 
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
 
+      # artifacts/<arch>/ is what the Containerfile's prebuilt stage takes.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p artifacts/${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/coresplitter artifacts/${{ matrix.arch }}/
+          strip artifacts/${{ matrix.arch }}/coresplitter
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.arch }}
+          path: artifacts/
+          retention-days: 1
+
+  # ── The multi-arch image, from those binaries ─────────────────────────────
+  image:
+    name: Image
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Load build versions
+        shell: bash
+        run: grep -E '^[A-Za-z_]+=' versions.env >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: artifacts/
+          merge-multiple: true
+
+      # QEMU lets buildx run the emulated bits of the non-native platform — here
+      # only the runtime stage's user setup (a few seconds); the binary is
+      # pre-compiled, so nothing heavy runs under emulation.
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `master` stays as an alias of the latest, for those who follow it.
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}
+            type=raw,value=latest
+            type=raw,value=master
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          target: runtime
+          build-args: |
+            BUILDER=prebuilt
+            ALPINE_VERSION=${{ env.ALPINE_VERSION }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── Tag it and publish the release, once all of it is built ───────────────
+  release:
+    name: GitHub release
+    needs: [version, build, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: downloads/
 
       - name: Package
         shell: bash
         run: |
-          STAGE=coresplitter-${{ github.ref_name }}-${{ matrix.target }}
-          mkdir -p "$STAGE"
-          cp target/${{ matrix.target }}/release/coresplitter "$STAGE/"
-          strip "$STAGE/coresplitter"
-          cp README.md LICENSE "$STAGE/"
-          tar -czf "$STAGE.tar.gz" "$STAGE"
-          echo "ARCHIVE=$STAGE.tar.gz" >> "$GITHUB_ENV"
+          mkdir -p dist
+          for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
+            arch=${pair%%:*}
+            target=${pair#*:}
+            stage=coresplitter-$VERSION-$target
+            mkdir -p "$stage"
+            install -m 0755 "downloads/binary-$arch/$arch/coresplitter" "$stage/"
+            cp README.md LICENSE "$stage/"
+            tar -czf "dist/$stage.tar.gz" "$stage"
+          done
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
 
-      - uses: actions/upload-artifact@v7
+      - uses: softprops/action-gh-release@v3
         with:
-          name: coresplitter-${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
-          if-no-files-found: error
-
-  # ── Create the GitHub Release and attach the archives ──────────────────────
-  release:
-    name: GitHub Release
-    needs: [build]
-    # Only publish on a real tag push; workflow_dispatch skips this job.
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Create release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          files: artifacts/*
+          tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.VERSION }}
+          body_path: downloads/notes/notes.md
+          make_latest: true
+          files: dist/*

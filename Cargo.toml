@@ -1,6 +1,7 @@
 [package]
 name = "coresplitter"
-version = "0.1.0"
+# No version here: CI stamps each release with its own number (see the
+# Releases section of the README).
 authors = ["Óscar García Amor"]
 license = "GPL-3.0"
 readme = "README.md"

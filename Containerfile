@@ -43,7 +43,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # TARGETARCH (amd64/arm64) is set automatically by buildx per target platform;
 # re-declare it here to use it in COPY. The artifacts/<arch>/ layout is produced
-# by the container.yml build matrix.
+# by the release.yml build matrix.
 FROM scratch AS prebuilt
 ARG TARGETARCH
 COPY --chmod=0755 artifacts/${TARGETARCH}/coresplitter /usr/bin/coresplitter

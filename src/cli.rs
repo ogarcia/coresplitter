@@ -5,10 +5,17 @@ use clap::Parser;
 use crate::core::{BackendType, CoreConfig, LogLevel};
 use crate::node::state::{Backlog, Retention};
 
+/// The version CI stamps on a release build, a plain number; `dev` for a
+/// local build.
+const VERSION: &str = match option_env!("CORESPLITTER_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "coresplitter",
-    version,
+    version = VERSION,
     about = "MeshCore client multiplexer with cache"
 )]
 pub struct Cli {
