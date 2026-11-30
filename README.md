@@ -282,54 +282,69 @@ cleanly on `systemctl stop`.
 
 ### Integration tests
 
-Uses a fake radio (`tools/fake_radio.py`) and a real proxy deployed on
-ephemeral ports. Requires Python 3.12+ with `uv`.
+Run the proxy between a fake radio and test clients, on ephemeral ports.
+The radio is `fake-meshcore`, from
+[meshctl's fakes](https://meshctl.ogarcia.me/fakes.html): it plays the
+firmware's companion protocol (contacts kept verbatim and listed one at a
+time, the message queue and its 0x83, the v1/v3 message layouts), and the
+tests drive it through its API: what it hears, a contact removed behind
+the proxy's back, commands it answers late. Take it from a meshctl release
+(`meshctl-fakes-*.tar.gz`) or build it in meshctl's repository with
+`cargo build -p meshctl-fakes`, then put it on the `PATH` or point
+`FAKE_MESHCORE` at it. Requires Python 3.12+; build the proxy first:
 
 ```bash
-uv run tools/test_proxy.py
+cargo build
+FAKE_MESHCORE=/path/to/fake-meshcore python3 tools/test_proxy.py
 ```
 
-All tests run sequentially. Each cycle spawns a fresh proxy and fake radio,
-runs the tests, and cleans up.
+All tests run sequentially against one proxy and one fake radio, spawned
+for the run and cleaned up after it.
 
-### Current tests (17 cases, 30 assertions, all PASS)
+### Current tests (23 cases, 43 assertions)
 
 | # | Test | Description |
 |---|------|-------------|
 | 1 | Multi-client concurrent | Two clients both receive SELF_INFO; one sends a message, the other receives the broadcast |
 | 2 | SET_CHANNEL + persistence | Creates a channel, verifies SQLite persistence after reconnection |
-| 3 | Injected channel msg via GET_MSG | Client waits for 0x83, polls with GET_MSG, gets CHANNEL_MSG_RECV (0x08) |
+| 3 | Injected channel msg via GET_MSG | The radio hears a channel message; the client gets its 0x83, polls with GET_MSG, gets CHANNEL_MSG_RECV (0x08) |
 | 4 | Injected contact msg via GET_MSG | Same as #3 for CONTACT_MSG_RECV (0x07) |
 | 5 | GET_MESSAGE polling | Client waits for 0x83, sends GET_MESSAGE, receives queued messages |
-| 6 | Multiple messages in order | FIFO polling: two consecutive messages have different content |
+| 6 | Multiple messages in order | FIFO polling: two messages the radio heard come out in the order heard |
 | 7 | Long message (>133 chars) | Two clients: one sends long text, the other receives the intact broadcast |
 | 8 | Contact send (0x02) | Two clients: one sends SEND_MSG, the other receives the raw payload broadcast |
 | 9 | GET_MSG reply fans out | Two clients; one polls via GET_MSG, the other sees the same frame via broadcast |
-| 10 | REMOVE_CONTACT purges cache | Removes a contact; the next cached GET_CONTACTS no longer lists it. One the radio refuses to remove stays in the cache |
+| 10 | REMOVE_CONTACT purges cache | Removes a contact; the next cached GET_CONTACTS no longer lists it. One another app already removed from the radio (the radio answers ERROR) stays in the cache |
 | 11 | Cached GET_CONTACTS mirrors radio | Cached CONTACT frames keep flags, path and lastmod; the `since` filter, START count and END lastmod follow the firmware |
 | 12 | ADD_UPDATE_CONTACT refreshes cache | After the radio accepts a contact update, the cached list shows its new name, path and lastmod |
-| 13 | Rejected send not echoed | SEND_CHAN_MSG to an unknown channel gets ERROR and no echo reaches the other client |
+| 13 | Rejected send not echoed | SEND_CHAN_MSG to a slot past the radio's channels gets ERROR and no echo reaches the other client |
 | 14 | Missed messages replayed | A client that was offline gets the message it missed through GET_MSG on reconnect, and only once |
 | 15 | Own messages not replayed | A client that sends and disconnects does not get its own message back on reconnect |
 | 16 | Same app on two ports | Two copies of the same app on different ports each get the missed message |
-| 17 | TCP reconnection | Kills fake radio: clients are closed and new connections refused; after reconnect GET_CHANNEL works |
+| 17 | TCP reconnection | Kills the fake radio: clients are closed and new connections refused; after reconnect GET_CHANNEL works |
 | 18 | Resent message echoed once | A SEND_CHAN_MSG retried with the same timestamp reaches the other client only once |
 | 19 | Radio queue fetched while offline | With no client connected the proxy fetches and stores the radio's messages; the app gets them when it reconnects |
 | 20 | Late reply not misrouted | A GET_CONTACT_BY_KEY the radio answers after the in-flight timeout gets ERROR, and its late reply does not reach the request queued behind it |
 | 21 | Unconfirmed message sent again | A client that gets a message and disconnects without sending another command gets it again on reconnect; once confirmed it is not sent again |
 | 22 | Request jumps the sync | With the radio slow on GET_CHANNEL, a request sent while the proxy resyncs after reconnecting is answered at once instead of waiting behind the 40 channel reads |
+| 23 | Message layout per version | A v1 and a v3 client get the same message in their own layout (0x07/0x08 vs 0x10/0x11); their DEVICE_QUERY never reaches the radio |
 
 ### Fake radio
 
+To try the proxy by hand, run the fake radio on its own (it listens on
+5000, as a real one) and put the proxy in front of it; its panel, at
+`http://127.0.0.1:5001/`, has its contacts talk:
+
 ```bash
-# TCP mode
-uv run tools/fake_radio.py --port 5050
+fake-meshcore
+```
 
-# TCP mode with simulated incoming messages
-uv run tools/fake_radio.py --port 5050 --inject
+For the serial backend, bridge a PTY to it; the serial and TCP links carry
+the same frames:
 
-# Serial PTY mode
-uv run tools/fake_radio.py --serial
+```bash
+socat pty,raw,echo=0,link=/tmp/ttyFAKE tcp:127.0.0.1:5000
+coresplitter --serial /tmp/ttyFAKE
 ```
 
 ## Container
@@ -395,4 +410,4 @@ binaries for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
 - **TCP backend**: tested against a real radio (Heltec V3, firmware v1.15.0)
 - **Serial backend**: implemented, pending hardware test
 - **BLE backend**: implemented, pending hardware test
-- **Tests**: 30/30 PASS (17 cases) on TCP backend against fake radio
+- **Tests**: 43/43 PASS (23 cases) on TCP backend against meshctl's fake radio

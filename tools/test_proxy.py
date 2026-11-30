@@ -1,21 +1,154 @@
 #!/usr/bin/env python3
-"""Integration tests for coresplitter proxy."""
+"""Integration tests for coresplitter proxy.
+
+The radio is `fake-meshcore` from meshctl's fakes: `$FAKE_MESHCORE`, or the
+one on the PATH. Builds nothing: run `cargo build` first.
+"""
 import asyncio
+import json
 import logging
 import os
+import pathlib
+import shutil
 import socket
 import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import time
-
-sys.path.insert(0, os.path.dirname(__file__))
+import urllib.parse
+import urllib.request
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
 )
 log = logging.getLogger("test")
+
+# --- The radio ---
+
+FAKE = os.environ.get("FAKE_MESHCORE") or shutil.which("fake-meshcore")
+
+ALPHA_KEY = bytes.fromhex("aabbccdd0011aabbccdd0011aabbccdd0011aabbccdd0011aabbccdd0011aabb")
+BRAVO_KEY = bytes.fromhex("1122334455661122334455661122334455661122334455661122334455661122")
+# Nobody's: looked up, the radio answers NOT_FOUND.
+SLOW_KEY = bytes([0x5A] * 32)
+
+# One client at a time, as a radio's TCP API, and two contacts that only
+# listen, so nothing reaches the radio's queue unless a test says it.
+NODE_FILE = f"""
+name = "FakeRadio"
+
+[fake]
+one_client = true
+
+[[fake.node]]
+id = "{ALPHA_KEY.hex()}"
+name = "Alpha Test"
+kind = "chat"
+lat = 43.3623
+lon = -8.4115
+flags = 1
+out_path_len = 2
+out_path = "2a7f"
+last_modified = 1700000100
+last_advert = 1700000000
+answers = false
+
+[[fake.node]]
+id = "{BRAVO_KEY.hex()}"
+name = "Bravo Test"
+kind = "chat"
+lat = 43.37
+lon = -8.42
+out_path_len = 0
+last_modified = 1700000200
+last_advert = 1700000000
+answers = false
+"""
+
+
+class FakeRadio:
+    """meshctl's fake-meshcore, driven through its API."""
+
+    def __init__(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix="coresplitter-radio-"))
+        (self.dir / "node.toml").write_text(NODE_FILE)
+        self.port = 0
+        self.api = None
+        self.proc = None
+
+    async def start(self) -> bool:
+        ready = self.dir / "ready.json"
+        ready.unlink(missing_ok=True)
+        self.proc = subprocess.Popen(
+            [FAKE, "--config", str(self.dir / "node.toml"), "--ready-file", str(ready), str(self.port)],
+            stdout=open(self.dir / "radio.log", "a"),
+            stderr=subprocess.STDOUT,
+        )
+        for _ in range(200):
+            if ready.exists():
+                ports = json.loads(ready.read_text())
+                self.port, self.api = ports["port"], ports["api"]
+                log.info("Fake radio started (PID=%d, port=%d)", self.proc.pid, self.port)
+                return True
+            await asyncio.sleep(0.05)
+        log.error("fake radio not ready, see %s", self.dir / "radio.log")
+        return False
+
+    async def stop(self):
+        """Go away like a powered-off node."""
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+            self.proc = None
+
+    def _call(self, method, path, body=None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.api}{path}",
+            json.dumps(body).encode() if body is not None else None,
+            {"Content-Type": "application/json"},
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=5) as answer:
+            text = answer.read().decode()
+        return json.loads(text) if text else None
+
+    def command(self, line: str):
+        said = self._call("POST", "/command", {"line": line})
+        log.info("  radio: %s -> %s", line, said)
+        return said
+
+    def forget_quietly(self, key: bytes):
+        """The contact goes from the radio and its client isn't told, as
+        another app removing it."""
+        self._call("DELETE", f"/nodes/{key.hex()}?quiet=true")
+
+    def events(self, kind: str) -> list[dict]:
+        query = urllib.parse.urlencode({"kind": kind})
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.api}/events?{query}", timeout=5) as answer:
+            return json.load(answer)
+
+    def hear_channel(self, text: str, slot=0, who="Bot"):
+        """Someone writes on a channel: the radio queues it and says 0x83."""
+        self.command(f"say #{slot} as {who} {text}")
+
+    def hear_direct(self, text: str):
+        """Alpha writes to the radio directly."""
+        self.command(f"say @{ALPHA_KEY.hex()} {text}")
+
+
+radio = FakeRadio()
+
+
+async def _injected(c, text, direct=False):
+    """Have the radio hear a message, then wait for its 0x83 on `c`."""
+    if direct:
+        radio.hear_direct(text)
+    else:
+        radio.hear_channel(text)
+    return await _wait_for_0x83(c, 5)
+
 
 # --- Helpers ---
 
@@ -305,12 +438,12 @@ async def test_injected_messages(proxy_port):
         await c.close()
         return
 
-    if not await _wait_for_0x83(c, 10):
-        fail("did not receive MESSAGES_WAITING (0x83) in 10s")
+    if not await _injected(c, "Test message on Public"):
+        fail("did not receive MESSAGES_WAITING (0x83) in 5s")
         await c.close()
         return
 
-    msg = await c.get_message()
+    msg = await _drain_for_text(c, b"Test message on Public")
     if msg and msg[0] == 0x08:
         ok("GET_MSG after 0x83 returns CHANNEL_MSG_RECV (0x08)")
     else:
@@ -328,22 +461,15 @@ async def test_contact_msg_received(proxy_port):
         await c.close()
         return
 
-    # The injector cycles through items; the 0x07 contact msg is item 1.
-    # Keep polling on every 0x83 until we hit a 0x07 (or timeout).
-    deadline = time.monotonic() + 30
     got_07 = False
-    while time.monotonic() < deadline:
-        if not await _wait_for_0x83(c, 10):
-            break
-        msg = await c.get_message()
-        if msg and msg[0] == 0x07:
-            got_07 = True
-            break
+    if await _injected(c, "Hello from Alpha", direct=True):
+        msg = await _drain_for_text(c, b"Hello from Alpha")
+        got_07 = bool(msg) and msg[0] == 0x07
 
     if got_07:
         ok("GET_MSG returns CONTACT_MSG_RECV (0x07)")
     else:
-        fail("did not retrieve a 0x07 via GET_MSG in 30s")
+        fail("did not retrieve a 0x07 via GET_MSG")
 
     await c.close()
 
@@ -357,25 +483,13 @@ async def test_get_message_polling(proxy_port):
         await c.close()
         return
 
-    # Wait for any 0x83 from the periodic injector (max 6s per cycle)
-    t0 = time.monotonic()
-    got_83 = False
-    while time.monotonic() - t0 < 10:
-        p = await c.recv(2)
-        if p is None:
-            break
-        if len(p) and p[0] == 0x83:
-            got_83 = True
-            break
-
-    if not got_83:
-        fail("did not receive MESSAGES_WAITING (0x83) in 10s")
+    if not await _injected(c, "Alerta: temperatura alta"):
+        fail("did not receive MESSAGES_WAITING (0x83) in 5s")
         await c.close()
         return
     ok("0x83 received")
 
-    # Drain queue: GET_MESSAGE until stale injector items are gone, then
-    # send one final GET_MESSAGE to verify the protocol works.
+    # Drain the queue: GET_MESSAGE until NO_MORE_MSGS.
     polled = []
     t0 = time.monotonic()
     while time.monotonic() - t0 < 8:
@@ -403,27 +517,24 @@ async def test_multiple_messages_order(proxy_port):
         await c.close()
         return
 
-    # Collect two consecutive messages via polling to verify ordering
+    await _drain_all(c)
+    radio.hear_channel("first in line")
+    radio.hear_channel("second in line")
     msgs = []
-    t0 = time.monotonic()
-    while len(msgs) < 2 and time.monotonic() - t0 < 20:
-        p = await c.recv(3)
-        if p is None or len(p) == 0:
-            continue
-        if p[0] == 0x83:
-            m = await c.get_message()
-            if m and m[0] in (0x07, 0x08):
-                msgs.append(m)
-    # After receiving two messages via push + poll, verify they differ
-    if len(msgs) >= 2:
-        txt0 = msgs[0][6:].decode("utf-8", errors="replace") if len(msgs[0]) > 6 else ""
-        txt1 = msgs[1][6:].decode("utf-8", errors="replace") if len(msgs[1]) > 6 else ""
-        if txt0 and txt1 and txt0 != txt1:
-            ok(f"two distinct messages in order: {txt0[:20]!r} ≠ {txt1[:20]!r}")
-        else:
-            fail(f"messages equal or empty: {txt0[:20]!r} vs {txt1[:20]!r}")
+    for _ in range(6):
+        m = await c.get_message()
+        if not m or m[0] == 0x0A:
+            if len(msgs) < 2:
+                await asyncio.sleep(0.5)
+                continue
+            break
+        if m[0] in (0x07, 0x08):
+            msgs.append(m)
+    texts = [m[8:].decode("utf-8", errors="replace") for m in msgs]
+    if texts[:2] == ["Bot: first in line", "Bot: second in line"]:
+        ok(f"two messages polled in order: {texts[:2]}")
     else:
-        fail(f"only got {len(msgs)} messages in 20s")
+        fail(f"messages out of order or missing: {texts}")
 
     await c.close()
 
@@ -481,8 +592,7 @@ async def test_send_contact_msg(proxy_port):
         await c2.close()
         return
 
-    dst = bytes.fromhex("aabbccddeeff")
-    r = await c1.send_msg(dst, "Hello contact")
+    r = await c1.send_msg(ALPHA_KEY[:6], "Hello contact")
     if not r:
         fail("SEND_MSG did not return MSG_SENT")
         await c1.close()
@@ -554,14 +664,16 @@ async def test_drain_while_offline(proxy_port, data_dir):
         return
     await c.close()
 
-    # The fake radio queues a message and sends 0x83 every 6 s. With no
-    # client connected, only the proxy itself can fetch it.
+    # The radio hears a message with no client connected: only the proxy
+    # itself can fetch it.
     def newest():
         with sqlite3.connect(os.path.join(data_dir, "state.db")) as db:
             return db.execute("SELECT id, frame FROM messages ORDER BY id DESC LIMIT 1").fetchone()
 
     before = newest()
     head = before[0] if before else 0
+    await asyncio.sleep(0.5)  # let the proxy notice the disconnect
+    radio.hear_channel("heard while you slept")
     row = None
     t0 = time.monotonic()
     while time.monotonic() - t0 < 15:
@@ -597,8 +709,8 @@ async def test_late_reply_not_misrouted(proxy_port):
 
     # The radio answers c1's lookup (NOT_FOUND) after the proxy has given
     # up on it, and only then the lookup c2 queued behind it.
-    from fake_radio import DEFAULT_CONTACTS, SLOW_KEY
-    alpha = DEFAULT_CONTACTS[0]["key"]
+    radio.command(f"radio stall=CMD_GET_CONTACT_BY_KEY/1e{SLOW_KEY[:2].hex()}:17000*1")
+    alpha = ALPHA_KEY
     await c1.send(b"\x1e" + SLOW_KEY)
     await asyncio.sleep(0.5)
     await c2.send(b"\x1e" + alpha)
@@ -675,7 +787,6 @@ async def test_unconfirmed_message_resent(proxy_port):
 
 
 async def test_reconnect_tcp(proxy_port):
-    global fake_proc, fake_pid, fake_port
     log.info("--- Test 17: TCP disconnection + reconnection ---")
     c = await connect_client(port=proxy_port)
     r = await c.appstart()
@@ -684,15 +795,8 @@ async def test_reconnect_tcp(proxy_port):
         await c.close()
         return
 
-    # Kill fake radio
-    if fake_proc and fake_proc.returncode is None:
-        log.info("  Killing fake radio (PID=%d)...", fake_pid)
-        fake_proc.terminate()
-        try:
-            await asyncio.wait_for(fake_proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            fake_proc.kill()
-    fake_proc = None
+    log.info("  Killing fake radio...")
+    await radio.stop()
 
     # With the radio gone the proxy must drop its clients (MeshCore has no
     # "unavailable" frame) instead of leaving them hanging.
@@ -718,8 +822,7 @@ async def test_reconnect_tcp(proxy_port):
         ok("proxy refuses connections while the radio is down")
 
     log.info("  Restarting fake radio...")
-    await start_fake(port=fake_port)
-    if not fake_proc:
+    if not await radio.start():
         fail("could not restart fake radio")
         return
 
@@ -740,23 +843,23 @@ async def test_reconnect_tcp(proxy_port):
 
 async def test_request_jumps_sync(proxy_port):
     log.info("--- Test 22: A client request does not wait behind the sync ---")
-    # Bring the radio back slow on GET_CHANNEL: the sync the proxy runs on
-    # reconnecting then takes 40 x 0.25 s = 10 s.
-    await stop_fake()
+    # Make the radio slow on GET_CHANNEL and drop its link: the sync the
+    # proxy runs on reconnecting then takes 40 x 0.5 s = 20 s.
+    radio.command("radio stall=CMD_GET_CHANNEL:500")
+    links = len(radio.events("connected"))
+    # Where to count from: the last thing the radio said before the drop.
+    mark = max((e["n"] for e in radio.events("connected,closed,received,answered")), default=0)
+    radio.command("drop")
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 5:
-        try:
-            probe = await connect_client(port=proxy_port)
-            await probe.close()
-            await asyncio.sleep(0.2)
-        except (ConnectionRefusedError, OSError):
-            break
-    await start_fake(port=fake_port, extra=("--channel-delay", "0.25"))
-    if not fake_proc:
-        fail("could not restart fake radio")
+    while len(radio.events("connected")) <= links and time.monotonic() - t0 < 20:
+        await asyncio.sleep(0.2)
+    if len(radio.events("connected")) <= links:
+        fail("proxy did not reconnect to the radio")
+        radio.command("radio stall=null")
         return
     if not await wait_for_port(proxy_port, timeout=20):
         fail("proxy did not reopen the frontend after reconnection")
+        radio.command("radio stall=null")
         return
 
     c = await connect_client(port=proxy_port)
@@ -765,8 +868,7 @@ async def test_request_jumps_sync(proxy_port):
         await c.close()
         return
 
-    from fake_radio import DEFAULT_CONTACTS
-    alpha = DEFAULT_CONTACTS[0]["key"]
+    alpha = ALPHA_KEY
     t0 = time.monotonic()
     await c.send(b"\x1e" + alpha)
     reply = None
@@ -776,10 +878,13 @@ async def test_request_jumps_sync(proxy_port):
             reply = p
             break
     took = time.monotonic() - t0
-    if reply and reply[0] == 0x03 and took < 3:
-        ok(f"request answered during the sync ({took:.1f} s)")
+    # How far the sync had gone: its GET_CHANNELs at the radio so far.
+    synced = len([e for e in radio.events("received")
+                  if e["n"] > mark and e.get("message", {}).get("code") == "CMD_GET_CHANNEL"])
+    if reply and reply[0] == 0x03 and took < 3 and synced < 40:
+        ok(f"request answered during the sync ({took:.1f} s, {synced} channels read)")
     else:
-        fail(f"request waited behind the sync ({took:.1f} s, "
+        fail(f"request waited behind the sync ({took:.1f} s, {synced} channels read, "
              f"r={reply.hex() if reply else 'None'})")
 
     # A cached read keeps its place and is still answered.
@@ -789,6 +894,7 @@ async def test_request_jumps_sync(proxy_port):
     else:
         fail(f"GET_CHANNEL during the sync: {r.hex() if r else 'None'}")
     await c.close()
+    radio.command("radio stall=null")
 
 
 async def test_get_msg_fans_out(proxy_port):
@@ -804,9 +910,10 @@ async def test_get_msg_fans_out(proxy_port):
         await c2.close()
         return
 
-    # Wait for an injector 0x83 on c1 (c2 sees it too but we don't act on it).
-    if not await _wait_for_0x83(c1, 10):
-        fail("c1 did not receive MESSAGES_WAITING (0x83) in 10s")
+    await _drain_all(c1)
+    # c2 sees the 0x83 too but doesn't act on it.
+    if not await _injected(c1, "Keep alive from fake radio"):
+        fail("c1 did not receive MESSAGES_WAITING (0x83) in 5s")
         await c1.close()
         await c2.close()
         return
@@ -821,9 +928,7 @@ async def test_get_msg_fans_out(proxy_port):
     ok(f"c1 GET_MSG → 0x{msg_c1[0]:02x}")
 
     # c2 should see the same message via fan-out broadcast (no GET_MSG of
-    # its own). Drain c2 until we find a matching 0x07/0x08. Need a
-    # generous window because c2 will also see broadcast 0x83 from the
-    # injector and we have to drain past those.
+    # its own). Drain c2, past its 0x83, until a matching 0x07/0x08.
     got_fanout = None
     seen = []
     t0 = time.monotonic()
@@ -871,8 +976,9 @@ async def test_message_layout_per_version(proxy_port):
         if not p or p[0] != 0x0D:
             fail(f"DEVICE_QUERY v{version} returned: {p.hex() if p else 'None'}")
 
-    if not await _wait_for_0x83(new, 10):
-        fail("v3 client did not receive MESSAGES_WAITING (0x83) in 10s")
+    await _drain_all(new)
+    if not await _injected(new, "for every version"):
+        fail("v3 client did not receive MESSAGES_WAITING (0x83) in 5s")
         await old.close()
         await new.close()
         return
@@ -907,6 +1013,14 @@ async def test_message_layout_per_version(proxy_port):
         ok(f"v1 client gets the same message as 0x{v1[0]:02x}")
     else:
         fail(f"v1 client got {v1.hex() if v1 else 'None'} for {v3.hex()}")
+
+    # The radio only ever got the proxy's own DEVICE_QUERY, at v3.
+    asked = [e["raw"] for e in radio.events("received")
+             if e.get("message", {}).get("code") == "CMD_DEVICE_QUERY"]
+    if asked and all(raw[2:4] == "03" for raw in asked):
+        ok("clients' DEVICE_QUERY never reaches the radio")
+    else:
+        fail(f"DEVICE_QUERY frames at the radio: {asked}")
 
     await old.close()
     await new.close()
@@ -955,11 +1069,10 @@ async def test_remove_contact(proxy_port):
                 return p
         return None
 
-    # The fake radio refuses to remove Alpha: the cache must keep it.
-    alpha_key = bytes.fromhex(
-        "aabbccdd0011aabbccdd0011aabbccdd0011aabbccdd0011aabbccdd0011aabb"
-    )
-    reply = await remove(alpha_key)
+    # Another app removed Alpha from the radio behind the proxy's back: the
+    # radio answers ERROR (not found), and the cache must keep it.
+    radio.forget_quietly(ALPHA_KEY)
+    reply = await remove(ALPHA_KEY)
     if reply != b"\x01\x02":
         fail(f"refused REMOVE_CONTACT reply: {reply.hex() if reply else 'None'}")
         await c.close()
@@ -971,10 +1084,7 @@ async def test_remove_contact(proxy_port):
         return
     ok("refused REMOVE_CONTACT → ERROR, contact kept in cache")
 
-    bravo_key = bytes.fromhex(
-        "1122334455661122334455661122334455661122334455661122334455661122"
-    )
-    reply = await remove(bravo_key)
+    reply = await remove(BRAVO_KEY)
     if reply is None or reply[0] != 0x00:
         fail(f"REMOVE_CONTACT reply: {reply.hex() if reply else 'None'}")
         await c.close()
@@ -1004,10 +1114,10 @@ async def test_rejected_send_not_echoed(proxy_port):
         await c2.close()
         return
 
-    # Channel 30 does not exist on the radio: it must answer ERROR and
-    # the other clients must not see the message as if it had been sent.
+    # Slot 40 is past the radio's channels: it must answer ERROR and the
+    # other clients must not see the message as if it had been sent.
     ts = int(time.time())
-    await c1.send(b"\x03" + bytes([0, 30]) + struct.pack("<I", ts) + b"never sent")
+    await c1.send(b"\x03" + bytes([0, 40]) + struct.pack("<I", ts) + b"never sent")
     reply = None
     t0 = time.monotonic()
     while time.monotonic() - t0 < 5:
@@ -1076,7 +1186,7 @@ async def test_contacts_served_verbatim(proxy_port):
         return
     _, frames, end = full
     alpha = next((f for f in frames if f[100:132].rstrip(b"\x00") == b"Alpha Test"), None)
-    # flags=1, out_path_len=2, out_path=2a7f, lastmod=1700000100 in fake_radio
+    # flags=1, out_path_len=2, out_path=2a7f, lastmod=1700000100 in NODE_FILE
     if (
         alpha
         and alpha[34] == 0x01
@@ -1277,42 +1387,8 @@ async def test_same_app_two_ports(proxy_port, proxy_port2):
 
 # --- Harness ---
 
-fake_proc = None
-fake_pid = None
-fake_port = None
 proxy_port = None
 proxy_proc = None
-
-async def start_fake(port=None, extra=()):
-    global fake_proc, fake_pid, fake_port
-    if port is None:
-        fake_port = await find_free_port()
-    else:
-        fake_port = port
-    fake_proc = await asyncio.create_subprocess_exec(
-        sys.executable, os.path.join(os.path.dirname(__file__), "fake_radio.py"),
-        "--port", str(fake_port), "--inject", *extra,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    fake_pid = fake_proc.pid
-    log.info("Fake radio started (PID=%d, port=%d)", fake_pid, fake_port)
-    ok = await wait_for_port(fake_port)
-    if not ok:
-        log.error("Fake radio no responde")
-        return False
-    return True
-
-async def stop_fake():
-    global fake_proc, fake_pid
-    if fake_proc and fake_proc.returncode is None:
-        fake_proc.terminate()
-        try:
-            await asyncio.wait_for(fake_proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            fake_proc.kill()
-    fake_proc = None
-    fake_pid = None
 
 async def main():
     global PASS, FAIL, proxy_proc, proxy_port
@@ -1320,7 +1396,13 @@ async def main():
     DATA_DIR = f"/tmp/cs_test_proxy/{os.getpid()}"
     subprocess.run(["rm", "-rf", DATA_DIR], check=False)
 
-    if not await start_fake():
+    if not FAKE or not os.path.exists(FAKE):
+        log.error(
+            "fake-meshcore not found: set FAKE_MESHCORE or put it on the PATH "
+            "(meshctl's release archive meshctl-fakes-*, or `cargo build -p meshctl-fakes` there)"
+        )
+        return
+    if not await radio.start():
         return
 
     proxy_port = await find_free_port()
@@ -1332,7 +1414,7 @@ async def main():
     proxy_proc = await asyncio.create_subprocess_exec(
         proxy_bin,
         "--tcp-backend-host", "127.0.0.1",
-        "--tcp-backend-port", str(fake_port),
+        "--tcp-backend-port", str(radio.port),
         "--tcp-frontend-port", f"{proxy_port},{proxy_port2}",
         "--data-dir", DATA_DIR,
         "--log-level", "info",
@@ -1354,7 +1436,7 @@ async def main():
     ok = await wait_for_port(proxy_port)
     if not ok:
         log.error("Proxy no responde en puerto %d", proxy_port)
-        await stop_fake()
+        await radio.stop()
         return
     log.info("Proxy ready on port %d", proxy_port)
 
@@ -1395,7 +1477,11 @@ async def main():
             await asyncio.wait_for(proxy_proc.wait(), timeout=5)
         except asyncio.TimeoutError:
             proxy_proc.kill()
-    await stop_fake()
+    await radio.stop()
+    if FAIL:
+        log.error("radio log: %s", radio.dir / "radio.log")
+    else:
+        shutil.rmtree(radio.dir, ignore_errors=True)
 
 if __name__ == "__main__":
     asyncio.run(main())
