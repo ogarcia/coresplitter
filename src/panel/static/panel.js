@@ -128,6 +128,17 @@ function joined(...parts) {
 
 const kv = (rows) => rows.filter(Boolean).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]);
 const line = (...cells) => el("div", { className: "line-row" }, ...cells);
+
+// The first lines of a long list, and one more that says how many are left
+// out and on which page they all are.
+function fewOf(lines, most, page, n = "n") {
+  if (lines.length <= most) return lines;
+  const shown = lines.slice(0, most - 1);
+  shown.push(el("a", { className: "line-row more-lines", href: `#${page}`, onclick: (e) => (e.preventDefault(), show(page)) },
+    el("span", { className: `faint ${n}` }, "…"), el("span", { className: "name" }, `${lines.length - shown.length} more`),
+    el("span", { className: "dim" }, `on the ${page} page`)));
+  return shown;
+}
 const lastOf = (list) => list?.[list.length - 1];
 // A big figure and what it is.
 const figure = (v, k, title = "") => el("div", { title }, el("div", { className: "big" }, v), el("div", { className: "dim" }, k));
@@ -545,15 +556,8 @@ function keySaid(c) {
 // most, the rest are told in one line that leads to the radio page.
 function channelLines(most = Infinity) {
   if (!channels.length) return [el("p", { className: "faint" }, "not known yet")];
-  const shown = channels.length > most ? channels.slice(0, most - 1) : channels;
-  const lines = shown.map((c) => line(el("span", { className: "faint n" }, String(c.index)),
-    el("span", { className: "name", title: channelTitle(c) }, channelTitle(c)), keySaid(c)));
-  if (shown.length < channels.length) {
-    lines.push(el("a", { className: "line-row more-lines", href: "#radio", onclick: (e) => (e.preventDefault(), show("radio")) },
-      el("span", { className: "faint n" }, "…"), el("span", { className: "name" }, `${channels.length - shown.length} more`),
-      el("span", { className: "dim" }, "on the radio page")));
-  }
-  return lines;
+  return fewOf(channels.map((c) => line(el("span", { className: "faint n" }, String(c.index)),
+    el("span", { className: "name", title: channelTitle(c) }, channelTitle(c)), keySaid(c))), most, "radio");
 }
 
 // --- Radio: on one side what matters of it at a glance, in places that
@@ -2287,7 +2291,7 @@ function drawStatus() {
     ...clients.ports.filter((p) => !clients.apps.some((a) => a.port === p) && !clients.anonymous.some((a) => a.port === p))
       .map((p) => line(el("span", { className: "faint n4" }, String(p)), el("span", { className: "grow dim" }, "nobody, ever"))),
   ];
-  $("st-apps").replaceChildren(...(appLines.length ? appLines : [el("p", { className: "faint" }, "…")]));
+  $("st-apps").replaceChildren(...(appLines.length ? fewOf(appLines, 5, "splitter", "n4") : [el("p", { className: "faint" }, "…")]));
 
   const hourAgo = now() - 3600;
   const kinds = Object.keys(KINDS).map((k) => [k, contactList.filter((c) => c.node_type === k).length]).filter(([, n]) => n);

@@ -578,9 +578,9 @@ main h2 .note { text-transform: none; letter-spacing: 0; color: var(--faint); }
   /* The channels fill what the side leaves, with a scroll of their own
      against the line between the sides; when the side is short, at
      least five show and the side scrolls. */
-  #radio .split > .side { display: flex; flex-direction: column; padding-right: 0; }
+  #radio .split > .side { display: flex; flex-direction: column; padding-right: 0; padding-bottom: 0; }
   #radio .split > .side > * { flex: none; margin-right: 24px; }
-  #radio .split > .side > #rd-channels { flex: 1 1 0; min-height: 152px; overflow: auto; overscroll-behavior: contain; margin-right: 0; padding-right: 24px; }
+  #radio .split > .side > #rd-channels { flex: 1 1 0; min-height: 152px; overflow: auto; overscroll-behavior: contain; margin-right: 0; padding-right: 24px; padding-bottom: 20px; }
   main > section#contacts:not([hidden]) { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; padding-top: 0; padding-bottom: 0; }
   #contacts .split { flex: 1; min-height: 0; flex-wrap: nowrap; }
   #contacts .split > .list { display: flex; flex-direction: column; min-height: 0; padding-bottom: 0; }
@@ -688,9 +688,9 @@ main h2 .note { text-transform: none; letter-spacing: 0; color: var(--faint); }
   /* The database keeps its place on top; the apps fill what it leaves,
      with a scroll of their own against the line between the sides. When
      the side is short, a few apps still show and the side scrolls. */
-  #splitter .split > .side { display: flex; flex-direction: column; padding-right: 0; }
+  #splitter .split > .side { display: flex; flex-direction: column; padding-right: 0; padding-bottom: 0; }
   #splitter .split > .side > * { flex: none; margin-right: 24px; }
-  #splitter .split > .side > .apps-box { flex: 1 1 0; min-height: 150px; overflow: auto; overscroll-behavior: contain; margin-right: 0; padding-right: 24px; }
+  #splitter .split > .side > .apps-box { flex: 1 1 0; min-height: 150px; overflow: auto; overscroll-behavior: contain; margin-right: 0; padding-right: 24px; padding-bottom: 20px; }
   #splitter .split > .log-side { display: flex; flex-direction: column; min-height: 0; padding-bottom: 0; padding-right: 0; }
   #splitter .log-side > .config-head { margin-right: 24px; }
   #splitter .log-side > .body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px 24px 20px 0; }
