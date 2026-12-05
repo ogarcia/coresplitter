@@ -9,13 +9,13 @@
 *One radio, many companion clients, all seeing the same node.*
 
 [![Release](https://img.shields.io/github/actions/workflow/status/ogarcia/coresplitter/release.yml?branch=master&style=for-the-badge&label=release&logo=githubactions&logoColor=white)](https://github.com/ogarcia/coresplitter/actions/workflows/release.yml)
-[![Latest version](https://img.shields.io/github/v/release/ogarcia/coresplitter?style=for-the-badge&label=version&color=5b3a9e)](https://github.com/ogarcia/coresplitter/releases/latest)
-[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-5b3a9e?style=for-the-badge)](LICENSE)
+[![Latest version](https://img.shields.io/github/v/release/ogarcia/coresplitter?style=for-the-badge&label=version&color=b7191c)](https://github.com/ogarcia/coresplitter/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0-b7191c?style=for-the-badge)](LICENSE)
 <br>
 [![Rust](https://img.shields.io/badge/Rust-single%20static%20binary-e66100?style=for-the-badge&logo=rust&logoColor=white)](#build)
 [![SQLite](https://img.shields.io/badge/SQLite-bundled-003b57?style=for-the-badge&logo=sqlite&logoColor=white)](#how-it-works)
-[![MeshCore companion protocol](https://img.shields.io/badge/MeshCore-companion%20protocol-8a6cc8?style=for-the-badge)](https://meshcore.io)
-[![Radio over TCP · serial · BLE](https://img.shields.io/badge/radio-TCP%20%C2%B7%20serial%20%C2%B7%20BLE-5b3a9e?style=for-the-badge)](#usage)
+[![MeshCore companion protocol](https://img.shields.io/badge/MeshCore-companion%20protocol-e15a50?style=for-the-badge)](https://meshcore.io)
+[![Radio over TCP · serial · BLE](https://img.shields.io/badge/radio-TCP%20%C2%B7%20serial%20%C2%B7%20BLE-b7191c?style=for-the-badge)](#usage)
 [![Container image](https://img.shields.io/badge/container-ghcr.io-2496ed?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/ogarcia/coresplitter/pkgs/container/coresplitter)
 
 [How it works](#how-it-works) · [Usage](#usage) · [Container](#container) · [Test suite](#test-suite)
