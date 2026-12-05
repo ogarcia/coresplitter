@@ -249,9 +249,6 @@
       <section id="splitter" hidden>
         <div class="split">
           <div class="side">
-            <h2>apps, by port and name</h2>
-            <div id="apps-lines"></div>
-            <p class="hint">Each app is told apart by the port it connects to and the name it gives: what it missed is kept for it while it is away.</p>
             <h2>database</h2>
             <div class="figures three" id="database-figures"></div>
             <p class="dim db-span" id="database-span"></p>
@@ -268,6 +265,11 @@
               </span>
             </div>
             <p class="hint">Messages deleted here are not sent to the apps that were away. Old ones also go on their own with --messages-retention-days.</p>
+            <h2>apps, by port and name</h2>
+            <div class="apps-box">
+              <div id="apps-lines"></div>
+              <p class="hint">Each app is told apart by the port it connects to and the name it gives: what it missed is kept for it while it is away.</p>
+            </div>
           </div>
           <div class="rest log-side">
             <div class="config-head">
