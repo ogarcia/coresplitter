@@ -7,10 +7,24 @@ use crate::node::state::{Backlog, Retention};
 
 /// The version CI stamps on a release build, a plain number; `dev` for a
 /// local build.
-const VERSION: &str = match option_env!("CORESPLITTER_VERSION") {
+pub const VERSION: &str = match option_env!("CORESPLITTER_VERSION") {
     Some(version) => version,
     None => "dev",
 };
+
+/// The commit built, short (a `+` after it: with changes not committed),
+/// when the build knew it.
+pub const COMMIT: Option<&str> = option_env!("CORESPLITTER_COMMIT");
+
+/// What the panel says it is: the release and its commit, or for a local
+/// build the commit alone, which tells builds apart where `dev` does not.
+pub fn version_said() -> String {
+    match (VERSION, COMMIT) {
+        ("dev", Some(commit)) => commit.to_owned(),
+        (version, Some(commit)) => format!("{version} · {commit}"),
+        (version, None) => version.to_owned(),
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -126,9 +140,49 @@ pub struct Cli {
     /// N = the last N messages, Nh / Nd = those of the last N hours / days
     #[arg(long, default_value = "0", env = "CORESPLITTER_NEW_CLIENT_BACKLOG")]
     pub new_client_backlog: Backlog,
+
+    /// Days to keep the panel's hourly figures: traffic, battery, airtime
+    /// and noise, charted back to when they began (0 = forever)
+    #[cfg(feature = "panel")]
+    #[arg(long, default_value_t = 180, env = "CORESPLITTER_STATS_RETENTION_DAYS")]
+    pub stats_retention_days: u32,
+
+    /// Address of the web panel and its API. Only this machine by
+    /// default: serving it anywhere else is a decision to make, not a
+    /// default to inherit
+    #[cfg(feature = "panel")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:5080",
+        env = "CORESPLITTER_PANEL_LISTEN"
+    )]
+    pub panel_listen: std::net::SocketAddr,
+
+    /// A token the panel asks for, in its login page or in the
+    /// X-Coresplitter-Token header. Without one the panel is open to
+    /// whoever reaches it: leave it on localhost, or put a proxy with its
+    /// own authentication in front
+    #[cfg(feature = "panel")]
+    #[arg(long, env = "CORESPLITTER_PANEL_TOKEN", hide_env_values = true)]
+    pub panel_token: Option<String>,
+
+    /// Do not serve the web panel, whatever the address and token given
+    /// (the panel image sets an address of its own)
+    #[cfg(feature = "panel")]
+    #[arg(long, env = "CORESPLITTER_NO_PANEL")]
+    pub no_panel: bool,
 }
 
 impl Cli {
+    /// How to serve the panel, unless it is not to be served.
+    #[cfg(feature = "panel")]
+    pub fn panel_config(&self) -> Option<crate::panel::PanelConfig> {
+        (!self.no_panel).then(|| crate::panel::PanelConfig {
+            listen: self.panel_listen,
+            token: self.panel_token.clone(),
+        })
+    }
+
     pub fn into_config(self) -> CoreConfig {
         let backend_type = if self.serial.is_some() {
             BackendType::Serial
@@ -166,6 +220,10 @@ impl Cli {
                 raw_rx_days: self.raw_rx_retention_days,
                 contacts_days: self.contacts_retention_days,
                 clients_days: self.clients_retention_days,
+                #[cfg(feature = "panel")]
+                hours_days: self.stats_retention_days,
+                #[cfg(not(feature = "panel"))]
+                hours_days: 0,
             },
             new_client_backlog: self.new_client_backlog,
         }
@@ -189,5 +247,29 @@ mod tests {
         unsafe { std::env::set_var("CORESPLITTER_DRAIN_OFFLINE", "true") };
         assert!(parse(&["coresplitter"]));
         unsafe { std::env::remove_var("CORESPLITTER_DRAIN_OFFLINE") };
+    }
+}
+
+#[cfg(all(test, feature = "panel"))]
+mod panel_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(["coresplitter"].iter().chain(args))
+    }
+
+    #[test]
+    fn the_panel_is_served_on_localhost_by_default() {
+        let panel = parse(&[]).unwrap().panel_config().unwrap();
+        assert_eq!(panel.listen, "127.0.0.1:5080".parse().unwrap());
+        assert_eq!(panel.token, None);
+    }
+
+    #[test]
+    fn unless_told_not_to() {
+        assert!(parse(&["--no-panel"]).unwrap().panel_config().is_none());
+        // Even with an address given, as the panel image gives one.
+        let cli = parse(&["--no-panel", "--panel-listen", "0.0.0.0:5080"]).unwrap();
+        assert!(cli.panel_config().is_none());
     }
 }

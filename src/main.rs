@@ -1,10 +1,15 @@
+#[cfg(feature = "panel")]
+mod activity;
 mod backend;
 mod cli;
 mod core;
 mod frontend;
 mod logging;
 mod node;
+#[cfg(feature = "panel")]
+mod panel;
 mod protocol;
+mod traffic;
 
 use clap::Parser;
 use tokio::signal;
@@ -43,7 +48,27 @@ async fn main() -> anyhow::Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
+    #[cfg(feature = "panel")]
+    let panel = cli.panel_config();
     let config = cli.into_config();
-    let mut core = core::Core::new(config, shutdown_rx).await?;
+    #[cfg(feature = "panel")]
+    let ports = config.tcp_frontend_ports.clone();
+    let mut core = core::Core::new(config, shutdown_rx.clone()).await?;
+
+    #[cfg(feature = "panel")]
+    if let Some(panel) = panel {
+        panel::start(
+            panel,
+            core.queries(),
+            core.events(),
+            core.state(),
+            ports,
+            shutdown_rx,
+        )
+        .await?;
+    }
+    #[cfg(not(feature = "panel"))]
+    drop(shutdown_rx);
+
     core.run().await
 }

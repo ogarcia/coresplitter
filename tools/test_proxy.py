@@ -1411,6 +1411,13 @@ async def main():
     proxy_bin = os.path.join(
         os.path.dirname(__file__), "..", "target", "debug", "coresplitter"
     )
+    # Built with `--features panel`, it gets a port of its own for it.
+    help_text = subprocess.run([proxy_bin, "--help"], capture_output=True, text=True).stdout
+    panel_args = (
+        ["--panel-listen", f"127.0.0.1:{await find_free_port()}"]
+        if "--panel-listen" in help_text
+        else []
+    )
     proxy_proc = await asyncio.create_subprocess_exec(
         proxy_bin,
         "--tcp-backend-host", "127.0.0.1",
@@ -1418,6 +1425,7 @@ async def main():
         "--tcp-frontend-port", f"{proxy_port},{proxy_port2}",
         "--data-dir", DATA_DIR,
         "--log-level", "info",
+        *panel_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
 

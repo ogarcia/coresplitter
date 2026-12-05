@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>coresplitter</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/panel.css" />
+    <script>
+      try {
+        const theme = localStorage.getItem("coresplitter.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body class="login">
+    <form method="post" action="/login">
+      <div class="brand">
+        <img class="icon" src="/favicon.svg" alt="" />
+        <span class="name">coresplitter</span>
+        <span class="dim">{{ version }}</span>
+      </div>
+      <label class="title" for="token">this panel asks for a token</label>
+      <div class="entry">
+        <input id="token" type="password" name="token" autocomplete="current-password" autofocus required
+          {% if wrong %}aria-invalid="true" aria-describedby="wrong"{% endif %} />
+        <button type="button" class="reveal" id="reveal" aria-controls="token" aria-pressed="false" hidden>show</button>
+      </div>
+      {% if wrong %}<p class="error" id="wrong" role="alert">That is not the token.</p>{% endif %}
+      <div class="foot">
+        <p class="hint">the one given with <code>--panel-token</code><br />kept until the browser closes</p>
+        <button class="enter" type="submit">enter <kbd>⏎</kbd></button>
+      </div>
+    </form>
+    <script>
+      const token = document.getElementById("token");
+      const reveal = document.getElementById("reveal");
+      reveal.hidden = false;
+      reveal.addEventListener("click", () => {
+        const shown = token.type === "password";
+        token.type = shown ? "text" : "password";
+        reveal.textContent = shown ? "hide" : "show";
+        reveal.setAttribute("aria-pressed", String(shown));
+        token.focus();
+      });
+    </script>
+  </body>
+</html>

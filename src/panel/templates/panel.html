@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>coresplitter</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/panel.css" />
+    <script>
+      try {
+        const theme = localStorage.getItem("coresplitter.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body class="panel">
+    <header>
+      <div class="brand">
+        <img class="icon" src="/favicon.svg" alt="" />
+        <span class="name">coresplitter</span>
+        <span class="where dim" id="where"></span>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="Sections">
+        <button role="tab" data-tab="status" aria-selected="true"><span class="key">1</span><span class="long">status</span><span class="short">home</span></button>
+        <button role="tab" data-tab="radio" aria-selected="false"><span class="key">2</span><span class="long">radio</span><span class="short">radio</span></button>
+        <button role="tab" data-tab="contacts" aria-selected="false"><span class="key">3</span><span class="long">contacts</span><span class="short">nodes</span></button>
+        <button role="tab" data-tab="traffic" aria-selected="false"><span class="key">4</span><span class="long">traffic</span><span class="short">log</span></button>
+        <button role="tab" data-tab="chat" aria-selected="false"><span class="key">5</span><span class="long">chat</span><span class="short">chat</span></button>
+        <button role="tab" data-tab="splitter" aria-selected="false"><span class="key">6</span><span class="long">splitter</span><span class="short">split</span></button>
+      </nav>
+      <div class="state">
+        <span class="node"><span id="node-avatar"></span> <span id="node-name">…</span> <span id="node-id" class="dim"></span></span>
+        <span id="radio-tag">…</span>
+        <span class="warn" id="live-tag" hidden title="The live updates are cut; the page tries again">○ not live</span>
+        <span id="said" class="said" role="status" aria-live="polite"></span>
+        <button type="button" id="settings-open" class="icon-button" title="Settings, keys and about (?)" aria-label="Settings, keys and about">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main">
+      <section id="status">
+        <div class="columns">
+          <div class="column">
+            <h2>radio</h2>
+            <dl class="kv" id="st-radio"></dl>
+            <h2>channels</h2>
+            <div id="st-channels"></div>
+            <h2>channel busy</h2>
+            <div id="st-util" class="zoom" data-chart="util"></div>
+          </div>
+          <div class="column">
+            <h2 id="st-traffic-title">traffic</h2>
+            <div class="figures" id="st-figures"></div>
+            <div id="st-hourly" class="zoom" data-chart="traffic"></div>
+            <div id="st-types"></div>
+          </div>
+          <div class="column">
+            <h2>apps</h2>
+            <div id="st-apps"></div>
+            <h2>mesh</h2>
+            <dl class="kv" id="st-mesh"></dl>
+          </div>
+          <div class="column wide">
+            <h2>activity</h2>
+            <div id="st-activity"></div>
+          </div>
+        </div>
+        <div class="live">
+          <h2 class="with-tools">traffic, live <span class="ok" id="st-rate"></span>
+            <label class="check aside-check"><input type="checkbox" id="st-heard" /> <span class="long">heard packets only</span><span class="short">heard</span> <kbd>h</kbd></label>
+            <span class="aside">a frame opens on a click · 4 for the whole log</span></h2>
+          <div class="table">
+            <table class="packets frames wide-only">
+              <thead>
+                <tr><th>time</th><th></th><th>who</th><th>frame</th><th>what</th><th class="num">snr</th><th class="num">rssi</th><th class="num">hops</th><th></th></tr>
+              </thead>
+              <tbody id="st-frames"></tbody>
+            </table>
+            <div class="narrow-only" id="st-lines"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="radio" hidden>
+        <div class="split">
+          <div class="side">
+            <div class="identity" id="rd-who"></div>
+            <dl class="kv" id="rd-node"></dl>
+            <h2>power</h2>
+            <div class="figures three" id="rd-power"></div>
+            <div class="chart zoom" id="rd-battery" data-chart="battery"></div>
+            <h2>air</h2>
+            <div class="figures three" id="rd-air"></div>
+            <div class="chart zoom" id="rd-util" data-chart="util"></div>
+            <h2>channels</h2>
+            <div id="rd-channels"></div>
+          </div>
+          <div class="rest">
+            <div class="config-head">
+              <nav class="subtabs" id="rd-tabs" aria-label="What the radio says"></nav>
+              <div class="config-tools">
+                <label class="find"><kbd>/</kbd><input id="radio-find" type="search" placeholder="find…" aria-label="Find a setting or a figure" /></label>
+                <div class="commands" aria-label="Tell the radio">
+                  <button type="button" data-do="resync" title="Read its contacts and channels again; apps keep the previous copy until it is done. Nothing goes on the air."><kbd>r</kbd>sync</button>
+                  <button type="button" data-do="time" title="Set its clock to the splitter's. Nothing goes on the air."><kbd>t</kbd>clock</button>
+                  <button type="button" data-do="advert" title="Send an advert to the nodes that hear it straight (zero hop). It goes on the air."><kbd>a</kbd>advert</button>
+                  <button type="button" data-do="flood" title="Send an advert the repeaters pass on (flood). It goes on the air."><kbd>f</kbd>flood…</button>
+                  <button type="button" data-do="console" title="Talk to its own console, as the apps' console does. A set changes the radio."><kbd>c</kbd>console</button>
+                  <button type="button" data-do="reboot" class="danger" title="Reboot it; every app loses it for a few seconds. Nothing goes on the air."><kbd>b</kbd>reboot…</button>
+                </div>
+              </div>
+            </div>
+            <div class="gist-row" title="Secrets are never shown. To change a setting, use an app or the console (c)."><p class="gist" id="rd-gist"></p><span class="aside">secrets never shown · to change it, use an app or the console</span></div>
+            <div class="settings" id="rd-settings"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="contacts" hidden>
+        <div class="split">
+          <div class="list">
+            <div class="config-head">
+              <div class="config-tools" id="ct-tools">
+                <label class="find"><kbd>/</kbd><input id="contacts-filter" type="search" placeholder="name or key…" aria-label="Find a contact" /></label>
+                <label class="pick" title="Only this kind of node">kind
+                  <select id="contacts-kind">
+                    <option value="">any</option>
+                    <option value="chat">chat</option>
+                    <option value="repeater">repeater</option>
+                    <option value="room">room</option>
+                    <option value="sensor">sensor</option>
+                  </select>
+                </label>
+                <label class="pick" title="Advertised this recently">advert
+                  <select id="contacts-heard">
+                    <option value="">any time</option>
+                    <option value="3600">1 h</option>
+                    <option value="86400">24 h</option>
+                    <option value="604800">7 days</option>
+                  </select>
+                </label>
+                <span class="aside"><span id="ct-count-list"></span> contacts · the radio itself is under 2 radio</span>
+              </div>
+            </div>
+            <div class="body" id="ct-list">
+              <table class="nodes">
+                <thead>
+                  <tr id="contacts-head">
+                    <th class="av"></th>
+                    <th data-sort="name">contact</th>
+                    <th data-sort="key" class="wide">key</th>
+                    <th data-sort="kind" class="mid">kind</th>
+                    <th data-sort="hops" class="num">path</th>
+                    <th data-sort="advert" class="num" aria-sort="descending">advert</th>
+                  </tr>
+                </thead>
+                <tbody id="contacts-rows"></tbody>
+              </table>
+            </div>
+          </div>
+          <aside class="detail" id="ct-detail" aria-live="polite"></aside>
+        </div>
+      </section>
+
+      <section id="traffic" hidden>
+        <div class="numbers" id="tf-numbers">
+          <div class="column">
+            <h2 class="with-tools"><span id="tf-title">since the splitter started</span><span class="legend-at" id="tf-legend"></span></h2>
+            <div class="figures four" id="tf-figures"></div>
+            <div class="chart zoom" id="stats-hourly" data-chart="traffic"></div>
+            <button type="button" class="more-toggle" id="tf-more" aria-expanded="false">all the numbers</button>
+          </div>
+          <div class="column more">
+            <h2>heard, by type</h2>
+            <div id="stats-types"></div>
+            <p class="dim tf-channels" id="stats-routes"></p>
+          </div>
+          <div class="column more">
+            <h2>hops taken</h2>
+            <div class="chart" id="stats-hops"></div>
+            <dl class="kv" id="stats-signal"></dl>
+          </div>
+          <div class="column more">
+            <h2>commands</h2>
+            <div id="stats-commands"></div>
+            <p class="dim tf-apps" id="stats-apps"></p>
+          </div>
+        </div>
+        <div class="log">
+          <div class="config-head">
+            <div class="config-tools">
+              <label class="find"><kbd>/</kbd><input id="f-code" type="search" placeholder="frame: name or 0x code" aria-label="Only frames of a code" /></label>
+              <label class="pick">way
+                <select id="f-direction">
+                  <option value="">both</option>
+                  <option value="to_radio">to the radio</option>
+                  <option value="from_radio">from the radio</option>
+                </select>
+              </label>
+              <label class="pick">who
+                <select id="f-party">
+                  <option value="">anybody</option>
+                  <option value="app">the apps</option>
+                  <option value="splitter">the splitter</option>
+                  <option value="panel">the panel</option>
+                </select>
+              </label>
+              <span class="tool-group">
+                <label class="pick">port <select id="f-port"><option value="">any</option></select></label>
+                <label class="pick" title="Only the packets heard of this type">type <select id="f-type"><option value="">any</option></select></label>
+                <span class="switches">
+                  <label class="check" title="Only the packets the radio heard (h)"><input id="f-heard" type="checkbox" /> heard <kbd>h</kbd></label>
+                  <label class="check" title="New frames on top as they come (p)"><input id="f-live" type="checkbox" checked /> live <kbd>p</kbd></label>
+                </span>
+                <span class="aside" id="f-said"></span>
+              </span>
+            </div>
+          </div>
+          <div class="body">
+            <table class="packets frames wide-only">
+              <thead>
+                <tr><th>time</th><th></th><th>who</th><th>frame</th><th>what</th><th class="num">snr</th><th class="num">rssi</th><th class="num">hops</th><th></th></tr>
+              </thead>
+              <tbody id="frames-rows"></tbody>
+            </table>
+            <div class="narrow-only" id="frames-lines"></div>
+            <p class="faint older" id="frames-more" hidden>older…</p>
+            <p class="hint">Every frame between the apps, the splitter and the radio, and every packet the radio heard. Kept in memory, the last 2000: the log starts empty every time the splitter starts.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="chat" hidden>
+        <div class="chats" id="chats">
+          <div class="chat-list">
+            <label class="find chat-find"><kbd>/</kbd><input id="chat-find" type="search" placeholder="find a chat" aria-label="Find a conversation" /></label>
+            <div class="chat-items" id="chat-items" aria-label="Conversations"></div>
+          </div>
+          <div class="chat-pane">
+            <div class="chat-head" id="chat-head"></div>
+            <div class="messages" id="chat-lines"><p class="empty">Pick a conversation.</p></div>
+            <p class="hint chat-foot">What the splitter keeps for the apps, to read: to answer, use an app.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="splitter" hidden>
+        <div class="split">
+          <div class="side">
+            <h2>apps, by port and name</h2>
+            <div id="apps-lines"></div>
+            <p class="hint">Each app is told apart by the port it connects to and the name it gives: what it missed is kept for it while it is away.</p>
+            <h2>database</h2>
+            <div class="figures three" id="database-figures"></div>
+            <p class="dim db-span" id="database-span"></p>
+            <div class="actions">
+              <a class="button" href="/api/v1/database/backup" download>download a copy</a>
+              <button type="button" data-do="vacuum" title="Give the free space in the database back to the disk">give space back</button>
+            </div>
+            <div class="actions">
+              <label class="inline" title="Delete the messages older than this many days">older than
+                <input id="older-days" type="number" min="1" value="30" /> days</label>
+              <span class="pair">
+                <button type="button" data-do="delete-older" class="danger">delete</button>
+                <button type="button" data-do="delete-all" class="danger">delete all</button>
+              </span>
+            </div>
+            <p class="hint">Messages deleted here are not sent to the apps that were away. Old ones also go on their own with --messages-retention-days.</p>
+          </div>
+          <div class="rest log-side">
+            <div class="config-head">
+              <div class="config-tools">
+                <label class="find"><kbd>/</kbd><input id="a-find" type="search" placeholder="radio, 5000, contact…" aria-label="Find in the activity" /></label>
+                <label class="pick">show
+                  <select id="a-level">
+                    <option value="">everything</option>
+                    <option value="warn">warnings and errors</option>
+                  </select>
+                </label>
+                <label class="check"><input id="a-live" type="checkbox" checked /> live <kbd>p</kbd></label>
+                <span class="aside" id="a-said"></span>
+              </div>
+            </div>
+            <div class="body">
+              <div class="activity" id="activity-rows"></div>
+              <p class="hint">What the splitter logged from INFO up, whatever the console shows. Kept in memory, the last 1000: it starts empty every time the splitter starts.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer id="keys" aria-label="Keys"></footer>
+    </main>
+
+    <dialog id="node-dialog" aria-labelledby="node-title">
+      <div class="head">
+        <span id="node-head-avatar"></span>
+        <h2 id="node-title" tabindex="-1" autofocus>contact</h2>
+        <span id="node-head-id" class="dim"></span>
+        <button type="button" id="node-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body" id="node-body"></div>
+    </dialog>
+
+    <dialog id="forget-dialog" aria-labelledby="forget-title">
+      <div class="head">
+        <h2 id="forget-title" tabindex="-1" autofocus>forget</h2>
+        <button type="button" id="forget-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body forget-body">
+        <label class="check"><input type="checkbox" id="forget-radio" checked /> from the radio's contacts</label>
+        <p class="hint">It comes back if its advert is heard again and the radio adds contacts on its own.</p>
+        <label class="check"><input type="checkbox" id="forget-messages" /> its messages kept here <span class="dim" id="forget-count"></span></label>
+        <p class="hint">What it sent to the radio. The apps that were away will not get them.</p>
+        <div class="doings">
+          <button type="button" id="forget-go" class="danger">forget</button>
+          <button type="button" id="forget-cancel">cancel</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="packet-dialog" aria-labelledby="packet-title">
+      <div class="head">
+        <span id="packet-head" class="packet-head"></span>
+        <h2 id="packet-title" tabindex="-1" autofocus>frame</h2>
+        <button type="button" id="packet-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body" id="packet-body"></div>
+    </dialog>
+
+    <dialog id="cli-dialog" aria-labelledby="cli-title">
+      <div class="head">
+        <h2 id="cli-title" tabindex="-1">console</h2>
+        <span id="cli-who" class="dim"></span>
+        <button type="button" id="cli-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body" id="cli-lines">
+        <p class="hint">The radio's own console, as in the apps. A <code>set</code> changes the radio as their settings do; what it says of itself is read again after each line. <span class="wide-only">↑ ↓ go through the lines run.</span></p>
+      </div>
+      <form class="cli-line" id="cli-form" autocomplete="off">
+        <span class="prompt" aria-hidden="true">&gt;</span>
+        <input id="cli-input" type="text" maxlength="160" placeholder="ver, get name, get radio…" aria-label="A line for the radio's console" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" />
+        <button type="submit" id="cli-run">run</button>
+      </form>
+    </dialog>
+
+    <dialog id="chart-dialog" aria-labelledby="chart-title">
+      <div class="head">
+        <h2 id="chart-title" tabindex="-1" autofocus>chart</h2>
+        <button type="button" id="chart-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body chart-body">
+        <div class="chart-tools">
+          <span id="chart-legend"></span>
+          <fieldset class="pill ranges" id="chart-ranges" aria-label="Span"></fieldset>
+        </div>
+        <div id="chart-plot"></div>
+        <p class="dim chart-note" id="chart-note"></p>
+        <div class="chart-foot">
+          <button type="button" class="table-toggle" id="chart-table-toggle" aria-expanded="false" aria-controls="chart-table">as a table</button>
+          <span class="chart-actions">
+            <button type="button" class="icon-button" id="chart-copy" title="Copy what is shown, to paste in a spreadsheet" aria-label="Copy what is shown">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 3.5v-1a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h1"/></svg>
+            </button>
+            <a class="icon-button" id="chart-csv" href="/api/v1/stats/history.csv" download title="Download every hour kept, as CSV" aria-label="Download every hour kept, as CSV">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 11v2.5h11V11"/></svg>
+            </a>
+          </span>
+        </div>
+        <div class="chart-table" id="chart-table" hidden></div>
+      </div>
+    </dialog>
+
+    <dialog id="contact-dialog" aria-labelledby="contact-title">
+      <div class="head">
+        <h2 id="contact-title">share this node</h2>
+        <button type="button" id="contact-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body contact-body">
+        <div class="qr" id="contact-qr" role="img" aria-label="QR code of this node, as a contact"></div>
+        <p class="dim">Scan it with a MeshCore app to add this node to its contacts.</p>
+        <p class="link"><code id="contact-url"></code></p>
+        <button type="button" id="contact-copy" hidden>copy</button>
+      </div>
+    </dialog>
+
+    <dialog id="settings" aria-labelledby="settings-title">
+      <div class="head">
+        <h2 id="settings-title">settings<span class="with-keys">, keys</span> &amp; about</h2>
+        <button type="button" id="settings-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body settings-body">
+        <div class="prefs">
+          <h3>this browser</h3>
+          <div class="pref">
+            <span class="pref-name" id="theme-name">theme</span>
+            <fieldset class="pill" id="theme-choice" aria-labelledby="theme-name">
+              <span class="thumb" aria-hidden="true"></span>
+              <label><input type="radio" name="theme" value="auto" /><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/></svg>auto</label>
+              <label><input type="radio" name="theme" value="dark" /><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12.5 10.2A5.5 5.5 0 0 1 5.8 3.5a5.5 5.5 0 1 0 6.7 6.7z"/></svg>dark</label>
+              <label><input type="radio" name="theme" value="light" /><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1"/></svg>light</label>
+            </fieldset>
+          </div>
+          <div class="pref">
+            <span class="pref-name">access</span>
+            {% if token %}<span class="dim">it holds the token</span>
+            <form method="post" action="/logout"><button type="submit">log out</button></form>{% else %}<span class="dim">no token: open to whoever reaches it</span>{% endif %}
+          </div>
+        </div>
+        <div class="keyblocks">
+          <h3>keys</h3>
+          <section class="keyblock" data-for="all">
+            <h4>everywhere</h4>
+            <dl class="keylist">
+              <dt>1 – 6</dt><dd>go to a section</dd>
+              <dt>? ,</dt><dd>this window</dd>
+              <dt>esc</dt><dd>close · leave a box</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="status">
+            <h4><kbd>1</kbd> status</h4>
+            <dl class="keylist">
+              <dt>h</dt><dd>heard packets only</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="radio">
+            <h4><kbd>2</kbd> radio</h4>
+            <dl class="keylist">
+              <dt>[ ]</dt><dd>previous · next part</dd>
+              <dt>/</dt><dd>find a setting</dd>
+              <dt>q</dt><dd>share the node by QR</dd>
+              <dt>r</dt><dd>read its contacts and channels again</dd>
+              <dt>t</dt><dd>set the clock</dd>
+              <dt>a f</dt><dd>advert · flood advert</dd>
+              <dt>c</dt><dd>the radio's console</dd>
+              <dt>b</dt><dd>reboot</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="contacts">
+            <h4><kbd>3</kbd> contacts</h4>
+            <dl class="keylist">
+              <dt>/</dt><dd>find a contact</dd>
+              <dt>j k</dt><dd>next · previous contact</dd>
+              <dt>enter</dt><dd>all of the contact</dd>
+              <dt>o</dt><dd>order by another column</dd>
+              <dt>q</dt><dd>share the contact by QR</dd>
+              <dt>c</dt><dd>its messages</dd>
+              <dt>del</dt><dd>forget it</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="traffic">
+            <h4><kbd>4</kbd> traffic</h4>
+            <dl class="keylist">
+              <dt>/</dt><dd>frames of a code</dd>
+              <dt>j k</dt><dd>next · previous frame</dd>
+              <dt>enter</dt><dd>open it</dd>
+              <dt>h</dt><dd>heard packets only</dd>
+              <dt>p</dt><dd>pause the log</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="chat">
+            <h4><kbd>5</kbd> chat</h4>
+            <dl class="keylist">
+              <dt>/</dt><dd>find a conversation</dd>
+              <dt>j k</dt><dd>next · previous one</dd>
+              <dt>alt ↓ ↑</dt><dd>the same, while typing too</dd>
+            </dl>
+          </section>
+          <section class="keyblock" data-for="splitter">
+            <h4><kbd>6</kbd> splitter</h4>
+            <dl class="keylist">
+              <dt>/</dt><dd>find in the activity</dd>
+              <dt>p</dt><dd>pause it</dd>
+            </dl>
+          </section>
+        </div>
+        <div class="about" id="about">
+          <h3>about</h3>
+          <div class="about-cols">
+            <div>
+              <p><b class="brand-name">coresplitter</b> <span id="version-said">{{ version }}</span></p>
+              <p class="dim">MeshCore client multiplexer with cache: one radio, many companion apps at once, all seeing the same node, and each kept the messages it missed while away.</p>
+            </div>
+            <dl class="kv">
+              <dt>API</dt><dd><a href="/api/docs">reference</a> · <a href="/api/openapi.json">OpenAPI</a></dd>
+              <dt>github</dt><dd><a href="https://github.com/ogarcia/coresplitter" rel="noreferrer">ogarcia/coresplitter</a></dd>
+              <dt>licence</dt><dd>GPL-3.0</dd>
+            </dl>
+          </div>
+          <p class="made">Made with <span class="heart" aria-label="love">♥</span> in Galicia, Spain, <span class="together">Europe <svg class="flag" viewBox="0 0 36 24" width="21" height="14" aria-label="European Union" role="img"><rect width="36" height="24" rx="2" fill="#039"/><path fill="#fc0" d="M 18.000,2.667 L 18.299,3.588 L 19.268,3.588 L 18.484,4.157 L 18.784,5.079 L 18.000,4.509 L 17.216,5.079 L 17.516,4.157 L 16.732,3.588 L 17.701,3.588 Z M 22.000,3.738 L 22.299,4.660 L 23.268,4.660 L 22.484,5.229 L 22.784,6.150 L 22.000,5.581 L 21.216,6.150 L 21.516,5.229 L 20.732,4.660 L 21.701,4.660 Z M 24.928,6.667 L 25.228,7.588 L 26.196,7.588 L 25.413,8.157 L 25.712,9.079 L 24.928,8.509 L 24.144,9.079 L 24.444,8.157 L 23.660,7.588 L 24.629,7.588 Z M 26.000,10.667 L 26.299,11.588 L 27.268,11.588 L 26.484,12.157 L 26.784,13.079 L 26.000,12.509 L 25.216,13.079 L 25.516,12.157 L 24.732,11.588 L 25.701,11.588 Z M 24.928,14.667 L 25.228,15.588 L 26.196,15.588 L 25.413,16.157 L 25.712,17.079 L 24.928,16.509 L 24.144,17.079 L 24.444,16.157 L 23.660,15.588 L 24.629,15.588 Z M 22.000,17.595 L 22.299,18.516 L 23.268,18.516 L 22.484,19.086 L 22.784,20.007 L 22.000,19.437 L 21.216,20.007 L 21.516,19.086 L 20.732,18.516 L 21.701,18.516 Z M 18.000,18.667 L 18.299,19.588 L 19.268,19.588 L 18.484,20.157 L 18.784,21.079 L 18.000,20.509 L 17.216,21.079 L 17.516,20.157 L 16.732,19.588 L 17.701,19.588 Z M 14.000,17.595 L 14.299,18.516 L 15.268,18.516 L 14.484,19.086 L 14.784,20.007 L 14.000,19.437 L 13.216,20.007 L 13.516,19.086 L 12.732,18.516 L 13.701,18.516 Z M 11.072,14.667 L 11.371,15.588 L 12.340,15.588 L 11.556,16.157 L 11.856,17.079 L 11.072,16.509 L 10.288,17.079 L 10.587,16.157 L 9.804,15.588 L 10.772,15.588 Z M 10.000,10.667 L 10.299,11.588 L 11.268,11.588 L 10.484,12.157 L 10.784,13.079 L 10.000,12.509 L 9.216,13.079 L 9.516,12.157 L 8.732,11.588 L 9.701,11.588 Z M 11.072,6.667 L 11.371,7.588 L 12.340,7.588 L 11.556,8.157 L 11.856,9.079 L 11.072,8.509 L 10.288,9.079 L 10.587,8.157 L 9.804,7.588 L 10.772,7.588 Z M 14.000,3.738 L 14.299,4.660 L 15.268,4.660 L 14.484,5.229 L 14.784,6.150 L 14.000,5.581 L 13.216,6.150 L 13.516,5.229 L 12.732,4.660 L 13.701,4.660 Z"/></svg></span> by Óscar García Amor</p>
+        </div>
+      </div>
+    </dialog>
+    <script src="/panel.js"></script>
+  </body>
+</html>

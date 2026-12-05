@@ -16,17 +16,30 @@ pub fn init(log_level: &str, json: bool) {
         EnvFilter::new(format!("coresplitter={level}"))
     });
 
-    if json {
-        let fmt_layer = fmt::layer().json().with_target(true).with_level(true);
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt_layer)
-            .init();
+    // Each layer filters on its own: the panel's activity log keeps what
+    // happened from INFO up whatever the console shows, but not each
+    // frame, which the panel shows in its traffic view.
+    let fmt_layer = if json {
+        fmt::layer()
+            .json()
+            .with_target(true)
+            .with_level(true)
+            .with_filter(filter)
+            .boxed()
     } else {
-        let fmt_layer = fmt::layer().with_target(false).with_level(true).compact();
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(fmt_layer)
-            .init();
-    }
+        fmt::layer()
+            .with_target(false)
+            .with_level(true)
+            .compact()
+            .with_filter(filter)
+            .boxed()
+    };
+    let registry = tracing_subscriber::registry().with(fmt_layer);
+    #[cfg(feature = "panel")]
+    let registry = registry.with(
+        crate::activity::Layer(crate::activity::Activity::global()).with_filter(EnvFilter::new(
+            format!("coresplitter=info,{}=off", crate::core::FRAMES),
+        )),
+    );
+    registry.init();
 }

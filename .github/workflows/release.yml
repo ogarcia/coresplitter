@@ -2,8 +2,10 @@ name: Release
 
 # Every push to master that changes what goes into the binary is a release:
 # the checks pass, it gets the next version (a plain number, 1, 2, 3…), its
-# static binaries and its image are built, and a GitHub release with them
-# and its commits is published under a tag of that number.
+# static binaries and its images are built, and a GitHub release with them
+# and its commits is published under a tag of that number. Each comes in two
+# flavours: full (with the web panel, the one `latest` is) and slim (the
+# proxy alone, a smaller binary).
 on:
   push:
     branches: [master]
@@ -11,6 +13,10 @@ on:
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "askama.toml"
+      - "assets/coresplitter-icon.svg"
+      - "assets/vendor/**"
       - "Containerfile"
       - ".dockerignore"
       - "versions.env"
@@ -76,7 +82,7 @@ jobs:
           path: notes.md
           retention-days: 1
 
-  # ── One static musl binary per arch, stamped with the version ─────────────
+  # ── Static musl binaries per arch, both flavours, stamped with the version 
   build:
     name: Build ${{ matrix.arch }}
     needs: version
@@ -113,13 +119,22 @@ jobs:
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
 
-      # artifacts/<arch>/ is what the Containerfile's prebuilt stage takes.
+      # artifacts/<flavour>/<arch>/ is what the Containerfile's prebuilt
+      # stages take. One after the other, so the second reuses what the
+      # first compiled of the dependencies both share.
       - name: Build
+        shell: bash
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
-          mkdir -p artifacts/${{ matrix.arch }}
-          cp target/${{ matrix.target }}/release/coresplitter artifacts/${{ matrix.arch }}/
-          strip artifacts/${{ matrix.arch }}/coresplitter
+          for flavour in full slim; do
+            features=()
+            [ "$flavour" = full ] && features=(--features panel)
+            cargo build --release --locked --target ${{ matrix.target }} "${features[@]}"
+            out=artifacts/$flavour/${{ matrix.arch }}
+            mkdir -p "$out"
+            cp target/${{ matrix.target }}/release/coresplitter "$out/"
+            strip "$out/coresplitter"
+          done
+          ls -l artifacts/*/${{ matrix.arch }}/coresplitter
 
       - uses: actions/upload-artifact@v7
         with:
@@ -127,7 +142,7 @@ jobs:
           path: artifacts/
           retention-days: 1
 
-  # ── The multi-arch image, from those binaries ─────────────────────────────
+  # ── The multi-arch images, one per flavour, from those binaries ───────────
   image:
     name: Image
     needs: [version, build]
@@ -161,9 +176,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # `master` stays as an alias of the latest, for those who follow it.
-      - name: Image metadata
-        id: meta
+      # The full one is `latest`; `master` stays as an alias of it, for those
+      # who follow it.
+      - name: Image metadata (full)
+        id: meta-full
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -175,18 +191,47 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
 
-      - uses: docker/build-push-action@v7
+      - name: Image metadata (slim)
+        id: meta-slim
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}-slim
+            type=raw,value=slim
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}-slim
+
+      - name: Build and push (full)
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Containerfile
           platforms: linux/amd64,linux/arm64
-          target: runtime
+          target: full
           build-args: |
             BUILDER=prebuilt
             ALPINE_VERSION=${{ env.ALPINE_VERSION }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.meta-full.outputs.tags }}
+          labels: ${{ steps.meta-full.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push (slim)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          target: slim
+          build-args: |
+            BUILDER=prebuilt
+            ALPINE_VERSION=${{ env.ALPINE_VERSION }}
+          push: true
+          tags: ${{ steps.meta-slim.outputs.tags }}
+          labels: ${{ steps.meta-slim.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -210,14 +255,20 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
-            arch=${pair%%:*}
-            target=${pair#*:}
-            stage=coresplitter-$VERSION-$target
-            mkdir -p "$stage"
-            install -m 0755 "downloads/binary-$arch/$arch/coresplitter" "$stage/"
-            cp README.md LICENSE "$stage/"
-            tar -czf "dist/$stage.tar.gz" "$stage"
+          # coresplitter-N-<target> is the full one, -N-slim-<target> the
+          # one without the panel.
+          for flavour in full slim; do
+            suffix=""
+            [ "$flavour" = slim ] && suffix="-slim"
+            for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
+              arch=${pair%%:*}
+              target=${pair#*:}
+              stage=coresplitter-$VERSION$suffix-$target
+              mkdir -p "$stage"
+              install -m 0755 "downloads/binary-$arch/$flavour/$arch/coresplitter" "$stage/"
+              cp README.md LICENSE "$stage/"
+              tar -czf "dist/$stage.tar.gz" "$stage"
+            done
           done
           (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
 

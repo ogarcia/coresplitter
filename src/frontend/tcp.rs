@@ -8,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Duration;
 
+use crate::core::Event;
 use crate::protocol::frame::{self, FrameParser};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -20,6 +21,12 @@ pub struct ClientId(u64);
 impl ClientId {
     pub fn new() -> Self {
         Self(NEXT_CLIENT_ID.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Its number, as the panel shows it.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn get(&self) -> u64 {
+        self.0
     }
 }
 
@@ -38,7 +45,17 @@ pub struct ClientCommand {
     pub payload: Vec<u8>,
 }
 
-pub type ClientDirectMap = Arc<Mutex<HashMap<ClientId, mpsc::UnboundedSender<Vec<u8>>>>>;
+/// A client connected: where to write to it, and who it is.
+pub struct ClientConn {
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// The frontend port it connected to.
+    pub port: u16,
+    pub peer: SocketAddr,
+    /// Unix time it connected at.
+    pub connected_at: i64,
+}
+
+pub type ClientDirectMap = Arc<Mutex<HashMap<ClientId, ClientConn>>>;
 
 pub struct TcpFrontend {
     bind_addrs: Vec<String>,
@@ -51,6 +68,8 @@ pub struct TcpFrontend {
     // client connection is closed.
     radio_up_rx: watch::Receiver<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    /// Told when a client comes or goes, for the panel.
+    events: broadcast::Sender<Event>,
 }
 
 impl TcpFrontend {
@@ -61,6 +80,7 @@ impl TcpFrontend {
         direct_map: ClientDirectMap,
         radio_up_rx: watch::Receiver<bool>,
         shutdown_rx: watch::Receiver<bool>,
+        events: broadcast::Sender<Event>,
     ) -> Self {
         Self {
             bind_addrs,
@@ -69,6 +89,7 @@ impl TcpFrontend {
             direct_map,
             radio_up_rx,
             shutdown_rx,
+            events,
         }
     }
 
@@ -112,7 +133,8 @@ impl TcpFrontend {
                         let broadcast_rx = self.broadcast_tx.subscribe();
                         let direct_map = self.direct_map.clone();
                         let radio_up_rx = self.radio_up_rx.clone();
-                        tracing::info!(addr = %addr, "spawning client handler");
+                        let events = self.events.clone();
+                        tracing::debug!(addr = %addr, "spawning client handler");
                         tokio::spawn(handle_client(
                             stream,
                             addr,
@@ -120,6 +142,7 @@ impl TcpFrontend {
                             broadcast_rx,
                             direct_map,
                             radio_up_rx,
+                            events,
                         ));
                     }
                     _ = down_rx.wait_for(|up| !*up) => {
@@ -162,6 +185,7 @@ async fn handle_client(
     mut broadcast_rx: broadcast::Receiver<Vec<u8>>,
     direct_map: ClientDirectMap,
     mut radio_up_rx: watch::Receiver<bool>,
+    events: broadcast::Sender<Event>,
 ) {
     let client_id = ClientId::new();
     tracing::info!(client = %client_id, addr = %addr, "client connected");
@@ -173,7 +197,16 @@ async fn handle_client(
     let mut parser = FrameParser::new();
 
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    direct_map.lock().unwrap().insert(client_id, direct_tx);
+    direct_map.lock().unwrap().insert(
+        client_id,
+        ClientConn {
+            tx: direct_tx,
+            port: local_port,
+            peer: addr,
+            connected_at: chrono::Utc::now().timestamp(),
+        },
+    );
+    let _ = events.send(Event::Clients);
 
     let mut read_handle = tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
@@ -246,5 +279,6 @@ async fn handle_client(
     write_handle.abort();
 
     direct_map.lock().unwrap().remove(&client_id);
+    let _ = events.send(Event::Clients);
     tracing::info!(client = %client_id, addr = %addr, "client disconnected");
 }

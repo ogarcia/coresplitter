@@ -14,12 +14,21 @@ MeshCore client multiplexer with cache: fans out a single physical radio
 caches state in SQLite.
 """
 keywords = ["meshcore", "lora", "proxy", "multiplexer", "sqlite"]
-include = ["src/", "LICENSE", "README.md"]
+include = ["src/", "assets/", "askama.toml", "build.rs", "LICENSE", "README.md"]
 edition = "2024"
 
 [features]
 default = []
 ble = ["btleplug"]
+panel = [
+    "dep:axum",
+    "dep:askama",
+    "dep:utoipa",
+    "dep:utoipa-axum",
+    "dep:utoipa-scalar",
+    "dep:qrcode",
+    "dep:sha2",
+]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -40,3 +49,18 @@ chrono = "0.4"
 
 # Bundle SQLite (no system dep required)
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+
+# The web panel, only with `--features panel`; see the Panel section of
+# the README.
+axum = { version = "0.8.9", optional = true }
+askama = { version = "0.16.1", optional = true }
+utoipa = { version = "6.0.0", optional = true }
+utoipa-axum = { version = "0.3.0", optional = true }
+utoipa-scalar = { version = "0.4.0", features = ["axum"], optional = true }
+# The radio as a contact to share: its link's QR code.
+qrcode = { version = "0.15", default-features = false, features = ["svg"], optional = true }
+sha2 = { version = "0.11", optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

@@ -3,13 +3,18 @@ name: CI
 on:
   # A push to master runs these checks as the first step of the release
   # (release.yml calls this workflow); pull requests run them alone. Only
-  # what cargo fmt, clippy and test look at: docs, tools and assets don't
-  # spend a run.
+  # what cargo fmt, clippy and test look at: docs, tools and the other
+  # assets don't spend a run. The panel builds in its templates' config,
+  # the icon and the bundled browser libraries.
   pull_request:
     paths:
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "askama.toml"
+      - "assets/coresplitter-icon.svg"
+      - "assets/vendor/**"
       - ".github/workflows/ci.yml"
   workflow_call:
 
@@ -31,5 +36,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (panel)
+        run: cargo clippy --all-targets --features panel -- -D warnings
       - name: Test
         run: cargo test --no-fail-fast
+      - name: Test (panel)
+        run: cargo test --no-fail-fast --features panel

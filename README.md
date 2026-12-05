@@ -34,6 +34,11 @@ mirror**.
 Sibling of [Tastic Splitter](https://github.com/ogarcia/tasticsplitter),
 which does the same for Meshtastic.
 
+![The web panel's status view](assets/screenshots/status-dark.png)
+
+<p align="center"><i>The optional <a href="#panel">web panel</a> ·
+<a href="assets/screenshots/README.md">more screenshots</a></i></p>
+
 ## How it works
 
 ```
@@ -125,8 +130,9 @@ which does the same for Meshtastic.
 ## Build
 
 Each [release](https://github.com/ogarcia/coresplitter/releases) has
-static binaries for Linux on x86_64 and aarch64, ready to run, without BLE
-support (see [Releases](#releases)). To build it yourself:
+static binaries for Linux on x86_64 and aarch64, ready to run, with the
+web panel and without it, and without BLE support (see
+[Releases](#releases)). To build it yourself:
 
 The default build excludes BLE support to avoid pulling in system
 dependencies (`dbus-1` headers):
@@ -136,7 +142,9 @@ cargo build --release
 ```
 
 The binary is at `target/release/coresplitter`. A build of your own says
-`dev` as its version.
+`dev` as its version. Add `--features panel` for the web panel (see
+[Panel](#panel)); it about doubles the size of the binary (some 11 MB
+against 6 MB, stripped).
 
 ### BLE support
 
@@ -210,6 +218,10 @@ cargo run --release --features ble -- \
 | `CORESPLITTER_CLIENTS_RETENTION_DAYS` | Days a client may stay away before it is forgotten, 0 = never (default: 180) |
 | `CORESPLITTER_NEW_CLIENT_BACKLOG` | Messages replayed to a never-seen client: 0 = none, N = last N messages, Nh / Nd = last N hours / days (default: 0) |
 | `CORESPLITTER_CONTACTS_RETENTION_DAYS` | Days a contact may be missing from the radio before it leaves the cache, 0 = never (default: 0) |
+| `CORESPLITTER_STATS_RETENTION_DAYS` | Days to keep the panel's hourly figures, 0 = forever (default: 180; panel builds only) |
+| `CORESPLITTER_PANEL_LISTEN` | Address of the [panel](#panel) (default: 127.0.0.1:5080; panel builds only) |
+| `CORESPLITTER_PANEL_TOKEN` | Token the panel asks for; none = open (panel builds only) |
+| `CORESPLITTER_NO_PANEL` | Don't serve the panel (panel builds only) |
 
 ### Database maintenance
 
@@ -233,6 +245,85 @@ with an incremental vacuum.
   sync *and* the radio hasn't reported it for that many days. In that
   mode the maintenance pass also triggers a full sync, so that "last
   sync" stays recent on long-running proxies.
+- **Hourly figures** (panel builds only), behind the panel's charts, go
+  after `CORESPLITTER_STATS_RETENTION_DAYS`.
+
+### Panel
+
+Built with `--features panel`, the binary also serves a web panel with
+what only the splitter knows: the radio as it sees it (connected or
+waiting to retry and why, firmware, its command queue, its battery and
+storage, how busy the channel is and how loud, its channels and who can
+read them: the public one, a hashtag one whose key comes from its name,
+or one with a key of its own), the apps on each frontend port (where they
+connect from, what they have yet to get), the contacts it caches (their
+kind, path and last advert) and the messages it keeps, read as
+conversations, reactions on the message they answer (to write, use an
+app). What the radio says of itself is shown too, field by field (its
+private key never), and any contact opens with everything the radio
+keeps of it and the messages it sent.
+
+It also keeps, in memory and only in this build, what went through since
+it started: a log of the last 2000 frames between the apps, the splitter
+and the radio, each decoded in a line, with what became of the commands
+and, for the packets the radio heard, their type, route, hops, SNR and
+RSSI; counters by packet type, hops, command and hour; and the splitter's
+own activity, the last 1000 things it logged from INFO up (the radio
+connecting or lost, apps coming and going, commands from the panel...),
+whatever `--log-level` the console has.
+
+Its charts (traffic, battery, channel use, airtime and noise) are the
+exception: they are kept in the database too, an hour a row, for as long
+as `--stats-retention-days` says (180 by default). After a restart they
+go on from where they were, and a click on one opens it over longer
+spans: a day, a week, 30 days, and 3 months, a year or all of it once
+that much is kept; what it shows copies as columns for a spreadsheet,
+and every hour kept downloads as CSV (`/api/v1/stats/history.csv`).
+Hours the splitter was not running in are left empty, not counted as
+quiet.
+
+It needs no map tiles nor anything else from the Internet. It is at
+`http://127.0.0.1:5080/` unless told otherwise; to reach it from other
+machines, or not to serve it at all:
+
+```bash
+coresplitter --tcp-backend-host 192.168.1.100 --panel-listen 0.0.0.0:5080
+coresplitter --tcp-backend-host 192.168.1.100 --no-panel
+```
+
+`--no-panel` wins over any address or token given. In the full
+[container image](#container) the panel listens on every address of the
+container (`CORESPLITTER_PANEL_LISTEN=0.0.0.0:5080`), so it is reached
+only where port 5080 is published; `CORESPLITTER_NO_PANEL=true` turns
+it off.
+
+From it the radio can also be told to read its contacts and channels
+again, set its clock, reboot, forget a contact or the path to it (none
+of it goes on the air), and to send its advert, to the nodes that hear it
+or flooded (which does). Its own console, the one the apps have, opens
+in a window: a line goes, what the radio says comes back. The splitter's
+database is looked after there too: its size and what it keeps, a copy to
+download, its free space given back, old messages deleted and app
+identities forgotten.
+
+It keeps itself current: `/api/v1/events` streams what changes as it
+changes (server-sent events), and the page reads again what it names.
+Everything it shows comes from that HTTP API under `/api/v1`, documented
+at `/api/docs` ([Scalar](https://scalar.com), served from the binary
+itself: it needs no Internet) and described at `/api/openapi.json`.
+
+Without a token the panel and its API are open to whoever reaches them:
+leave it on `127.0.0.1`, which is why that is the default, or put a proxy
+with its own authentication in front. With `--panel-token` (or
+`CORESPLITTER_PANEL_TOKEN`) the panel asks for it on a login page, and
+the API in the `X-Coresplitter-Token` header:
+
+```bash
+curl -H 'X-Coresplitter-Token: s3cret' http://127.0.0.1:5080/api/v1/radio
+```
+
+The reference and its document stay open: they tell how to ask, not what
+the splitter knows.
 
 ### Running as a systemd service
 
@@ -355,20 +446,33 @@ coresplitter --serial /tmp/ttyFAKE
 
 ## Container
 
+The image comes in two flavours:
+
+- **full**, with the [web panel](#panel) listening on port 5080 of the
+  container (publish it to reach it, and give it a token if it is reached
+  by more than you);
+- **slim**, the proxy alone, a binary half the size.
+
+| Tag | Flavour |
+| --- | --- |
+| `latest`, `master`, `12` | full (`master` is an alias of `latest`, kept for those who follow it) |
+| `slim`, `12-slim` | slim |
+
 A multi-stage `Containerfile` is included. Built locally, it compiles the
-binary from source:
+binary from source; the full flavour is the default, `--target slim`
+builds the other:
 
 ```bash
 docker build -t coresplitter -f Containerfile .
+docker build --target slim -t coresplitter:slim -f Containerfile .
 docker run --rm coresplitter --help
 ```
 
-Each release compiles static musl binaries for amd64 and arm64 on native
-runners (with a cargo cache) and injects them with `--build-arg
-BUILDER=prebuilt`, publishing a multi-arch image to
-`ghcr.io/ogarcia/coresplitter` tagged with its version (`12`), `latest`
-and `master` (an alias of `latest`, kept for those who follow it). Base
-image versions live in `versions.env`.
+Each release compiles static musl binaries of both flavours for amd64 and
+arm64 on native runners (with a cargo cache) and injects them with
+`--build-arg BUILDER=prebuilt`, publishing both multi-arch images to
+`ghcr.io/ogarcia/coresplitter`. Base image versions live in
+`versions.env`.
 
 ### Serial device in a rootless container
 
@@ -392,6 +496,8 @@ AddDevice=/dev/serial/by-id/your-device-id:/dev/ttyUSB0
 GroupAdd=keep-groups
 Environment=CORESPLITTER_SERIAL_PORT=/dev/ttyUSB0
 PublishPort=5000:5000
+# The panel (full image); leave it out not to reach it from outside
+PublishPort=127.0.0.1:5080:5080
 Volume=coresplitter.volume:/var/lib/coresplitter
 
 [Service]
@@ -415,10 +521,12 @@ a plain number that goes up by one each time (`1`, `2`, `3`…), as
 systemd's. Once the checks pass, CI tags it, publishes a GitHub release
 with static binaries for `x86_64-unknown-linux-musl` and
 `aarch64-unknown-linux-musl` (and their `SHA256SUMS`) and the commits
-since the last one, and pushes its container image. `coresplitter
---version` says which one a binary is.
+since the last one, and pushes its container images. Binaries and images
+come with the web panel (`coresplitter-12-<target>.tar.gz`, image
+`latest`) and without it (`coresplitter-12-slim-<target>.tar.gz`, image
+`slim`). `coresplitter --version` says which version a binary is.
 
-The release binaries and the image are built without BLE support, which
+The release binaries and the images are built without BLE support, which
 links against the system's D-Bus library: for BLE, build it yourself (see
 [BLE support](#ble-support)).
 

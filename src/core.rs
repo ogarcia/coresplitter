@@ -5,15 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{self, Duration};
 
 use crate::backend;
-use crate::frontend::tcp::{ClientCommand, ClientDirectMap, ClientId, TcpFrontend};
+use crate::frontend::tcp::{ClientCommand, ClientConn, ClientDirectMap, ClientId, TcpFrontend};
 use crate::node::state::{Backlog, CachedChannel, CachedContact, NewMessage, NodeState, Retention};
 use crate::protocol::decode::{
     DecodedValue, decode_command_payload, decode_response_payload, format_decoded,
 };
+use crate::protocol::info::{Battery, DeviceInfo, SelfInfo};
+use crate::traffic::{Delivery, Origin, Outcome, Traffic};
 
 /// How long the radio may stay silent on an in-flight request. Measured
 /// from the last frame of the reply, so a long GET_CONTACTS stream over a
@@ -43,6 +45,13 @@ const MAX_RECENT_ECHOES: usize = 160;
 const TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the database is purged according to the retention settings.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// How often the splitter asks the radio its battery and stats, for the
+/// panel's health view. Only with the panel: without it nobody would look.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(120);
+/// How often the panel's hourly figures are written, so a restart loses
+/// only the last ones; the core writes them once more as it stops.
+#[cfg(feature = "panel")]
+const HOURS_SAVE_INTERVAL: Duration = Duration::from_secs(300);
 /// Maximum age of a pending_acks entry before it is considered abandoned.
 /// LoRa retransmissions inside the radio top out around ~30 s; five minutes
 /// is comfortably above any realistic real ACK and short enough to bound
@@ -152,6 +161,8 @@ struct InFlight {
     /// (port, app name) of the requesting client, captured at dispatch so
     /// it is still known if the client disconnects before the reply.
     origin: Option<(u16, String)>,
+    /// Its place in the panel's traffic log.
+    seq: Option<u64>,
 }
 
 impl InFlight {
@@ -198,6 +209,19 @@ struct Queued {
     /// `None` for internal sync commands; `Some` for client requests.
     client_id: Option<ClientId>,
     payload: Vec<u8>,
+    /// Its place in the panel's traffic log, once logged.
+    seq: Option<u64>,
+}
+
+impl Queued {
+    /// A command of the splitter's own.
+    fn internal(payload: Vec<u8>) -> Self {
+        Self {
+            client_id: None,
+            payload,
+            seq: None,
+        }
+    }
 }
 
 /// Whether `try_serve_from_cache` may answer this command without the radio.
@@ -259,6 +283,217 @@ fn awaiting_for(payload: &[u8]) -> Awaiting {
     }
 }
 
+/// What the panel asks the core. The core answers from its own loop, so
+/// the panel sees exactly what the core sees, and nothing is kept up to
+/// date for it while nobody asks. Without the panel nobody ever does.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Query {
+    Radio(oneshot::Sender<RadioView>),
+    Connections(oneshot::Sender<Vec<ConnectionView>>),
+    #[cfg(feature = "panel")]
+    Frames(
+        crate::traffic::Filter,
+        oneshot::Sender<Vec<crate::traffic::Frame>>,
+    ),
+    #[cfg(feature = "panel")]
+    Frame(u64, oneshot::Sender<Option<crate::traffic::Frame>>),
+    #[cfg(feature = "panel")]
+    Stats(oneshot::Sender<crate::traffic::Stats>),
+    #[cfg(feature = "panel")]
+    Health(oneshot::Sender<crate::traffic::Health>),
+    /// This hour and the one before, for the database.
+    #[cfg(feature = "panel")]
+    Hours(oneshot::Sender<Vec<crate::traffic::HourRow>>),
+    /// Do something to the radio; answered once it is under way.
+    Command(Command, oneshot::Sender<Result<(), CommandError>>),
+    /// A line for the radio's own console. Answered at once with where its
+    /// answer will come, as it waits its turn in the queue.
+    Cli(
+        String,
+        oneshot::Sender<Result<oneshot::Receiver<CliAnswer>, CommandError>>,
+    ),
+}
+
+/// What the radio's console made of a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum CliAnswer {
+    /// What it said.
+    Reply(String),
+    /// It refused the command, with its error code: an old firmware has
+    /// no console here.
+    Refused(u8),
+    /// It said nothing in time: a `reboot`, or a radio that hangs.
+    Silent,
+    /// The link to it went before it answered.
+    Lost,
+}
+
+/// What the panel can have the radio do. Each goes through the queue like
+/// any app's command, logged as the panel's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Command {
+    /// Read its contacts and channels again.
+    Resync,
+    /// Set its clock to the splitter's.
+    SetTime,
+    /// Reboot it; the splitter reconnects on its own.
+    Reboot,
+    /// Send its advert: flooded, or only to those that hear it directly.
+    Advert { flood: bool },
+    /// Remove a contact, by its key.
+    RemoveContact([u8; 32]),
+    /// Forget the path to a contact: the next message floods.
+    ResetPath([u8; 32]),
+}
+
+/// Why a command was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum CommandError {
+    /// There is no radio session to do it in.
+    RadioDown,
+}
+
+/// What changed, for the panel's live view: it asks again for what it
+/// shows of it. Nobody listens without the panel, and then sending costs
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Event {
+    /// Its state, what it says of itself, its battery, the queue.
+    Radio,
+    /// An app connected, identified itself or left.
+    Clients,
+    /// The contacts kept.
+    Contacts,
+    /// The channels kept.
+    Channels,
+    /// A message was stored, with this id.
+    Message(i64),
+    /// A frame went into the traffic log, at this place.
+    Frame(u64),
+}
+
+/// Events a slow panel may fall behind by before it is told to read
+/// everything again.
+const EVENTS_BACKLOG: usize = 256;
+
+/// Where the core is with the radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum RadioState {
+    Connecting,
+    /// Connected, reading its contacts and channels.
+    Syncing,
+    /// Connected and read: clients are served.
+    Up,
+    /// Lost or never reached; waiting to try again.
+    Waiting,
+}
+
+/// The radio as the core sees it.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct RadioView {
+    /// How it is reached: `tcp host:port`, `serial /dev/ttyUSB0`...
+    pub backend: String,
+    pub state: RadioState,
+    /// Why the last connection attempt failed, while waiting.
+    pub last_error: Option<String>,
+    /// Unix time of the next attempt, while waiting.
+    pub next_attempt: Option<i64>,
+    /// Unix time the current session came up at.
+    pub up_since: Option<i64>,
+    /// Times the radio was lost since the start.
+    pub losses: u32,
+    pub self_info: Option<SelfInfo>,
+    pub device_info: Option<DeviceInfo>,
+    /// Its battery as last read, and when (unix time).
+    pub battery: Option<(i64, Battery)>,
+    /// The command the radio is answering now, as the protocol names it.
+    pub in_flight: Option<String>,
+    /// Commands waiting their turn: the apps' and the splitter's own.
+    pub waiting: usize,
+}
+
+/// A live client connection.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct ConnectionView {
+    pub id: u64,
+    pub port: u16,
+    pub peer: std::net::SocketAddr,
+    pub connected_at: i64,
+    /// The app's name, once it said it in APP_START.
+    pub app: Option<String>,
+    /// Messages it missed still to be served to it.
+    pub missed: usize,
+}
+
+/// How the radio is reached, owned, so that opening it borrows nothing
+/// from the core while the core goes on answering the panel.
+#[derive(Clone)]
+struct BackendSpec {
+    kind: BackendType,
+    serial_port: Option<String>,
+    serial_baud: u32,
+    ble_address: Option<String>,
+    #[cfg_attr(not(feature = "ble"), allow(dead_code))]
+    ble_pin: String,
+    tcp_host: Option<String>,
+    tcp_port: u16,
+}
+
+impl BackendSpec {
+    fn of(config: &CoreConfig) -> Self {
+        Self {
+            kind: config.backend_type,
+            serial_port: config.serial_port.clone(),
+            serial_baud: config.serial_baud,
+            ble_address: config.ble_address.clone(),
+            ble_pin: config.ble_pin.clone(),
+            tcp_host: config.tcp_backend_host.clone(),
+            tcp_port: config.tcp_backend_port,
+        }
+    }
+
+    /// As the panel shows it.
+    fn said(&self) -> String {
+        match self.kind {
+            BackendType::Serial => format!("serial {}", self.serial_port.as_deref().unwrap_or("?")),
+            BackendType::Ble => format!("ble {}", self.ble_address.as_deref().unwrap_or("?")),
+            BackendType::Tcp => format!(
+                "tcp {}:{}",
+                self.tcp_host.as_deref().unwrap_or("?"),
+                self.tcp_port
+            ),
+        }
+    }
+
+    async fn open(self) -> Result<backend::RadioIo> {
+        Ok(match self.kind {
+            BackendType::Serial => {
+                let port = self.serial_port.context("serial port not specified")?;
+                tracing::info!(port = %port, baud = self.serial_baud, "connecting to radio via serial");
+                backend::serial::connect(&port, self.serial_baud).await?
+            }
+            BackendType::Ble => {
+                let addr = self.ble_address.context("BLE address not specified")?;
+                tracing::info!(addr = %addr, "connecting to radio via BLE");
+                #[cfg(not(feature = "ble"))]
+                anyhow::bail!("BLE support not compiled (rebuild with --features ble)");
+                #[cfg(feature = "ble")]
+                backend::ble::connect(&addr, &self.ble_pin).await?
+            }
+            BackendType::Tcp => {
+                let host = self.tcp_host.context("TCP backend host not specified")?;
+                tracing::info!(host = %host, port = %self.tcp_port, "connecting to radio via TCP");
+                backend::tcp::connect(&host, self.tcp_port).await?
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendType {
     Serial,
@@ -303,6 +538,9 @@ pub struct Core {
     radio_pubkey: Option<[u8; 32]>,
     radio_name: Option<String>,
     max_channels: u8,
+    /// Whether the log has told the radio's channels yet: once, and again
+    /// only if they change, however often DEVICE_INFO is read.
+    max_channels_told: bool,
     radio_send_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     radio_recv_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -329,6 +567,10 @@ pub struct Core {
     recent_echoes: VecDeque<Vec<u8>>,
     // Timed-out commands whose reply has not arrived yet (see `Ghost`).
     ghosts: VecDeque<Ghost>,
+    /// Who waits for each console line of the panel's, in the order they
+    /// are queued: the panel's own RUN_CLI_COMMANDs, and nothing else,
+    /// go to the radio with no client.
+    cli_waiting: VecDeque<oneshot::Sender<CliAnswer>>,
     // Identified clients, keyed by connection. Entries of disconnected
     // clients are dropped lazily (see follow_head).
     sessions: HashMap<ClientId, Session>,
@@ -336,25 +578,60 @@ pub struct Core {
     // never sent one are taken as v0, like the firmware does. Dropped
     // lazily along with `sessions`.
     protocol_versions: HashMap<ClientId, u8>,
+    query_tx: mpsc::UnboundedSender<Query>,
+    query_rx: mpsc::UnboundedReceiver<Query>,
+    events: broadcast::Sender<Event>,
+    radio_state: RadioState,
+    last_error: Option<String>,
+    next_attempt: Option<i64>,
+    up_since: Option<i64>,
+    losses: u32,
+    /// The battery as the radio last told it, and when.
+    battery: Option<(i64, Battery)>,
+    /// What went through, for the panel; nothing without it.
+    traffic: Traffic,
+    /// The place in the traffic log of the radio frame being handled.
+    rx_seq: Option<u64>,
+    /// The radio refused GET_STATS this session (an older firmware).
+    no_stats: bool,
 }
 
 impl Core {
     pub async fn new(config: CoreConfig, shutdown_rx: watch::Receiver<bool>) -> Result<Self> {
-        let state = NodeState::open(config.data_dir.join("state.db")).await?;
+        let state = Arc::new(NodeState::open(config.data_dir.join("state.db")).await?);
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (broadcast_tx, _) = broadcast::channel(256);
 
         let (_, dummy_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (query_tx, query_rx) = mpsc::unbounded_channel();
+
+        // The panel's figures go on from those kept, and are kept as they go.
+        #[allow(unused_mut)]
+        let mut traffic = Traffic::new();
+        #[cfg(feature = "panel")]
+        {
+            let day_ago = chrono::Utc::now().timestamp() - 24 * 3600;
+            match state.hours(day_ago, 3600, 0).await {
+                Ok(rows) => traffic.seed(&rows),
+                Err(e) => tracing::warn!(error = %e, "could not read the hourly figures kept"),
+            }
+            tokio::spawn(hours_loop(
+                state.clone(),
+                query_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
 
         Ok(Self {
             config,
-            state: Arc::new(state),
+            state,
             self_info_raw: None,
             device_info_raw: None,
             radio_pubkey: None,
             radio_name: None,
             max_channels: 40,
+            max_channels_told: false,
             radio_send_tx: None,
             radio_recv_rx: dummy_rx,
             shutdown_rx,
@@ -368,13 +645,356 @@ impl Core {
             pending_acks: HashMap::new(),
             recent_echoes: VecDeque::new(),
             ghosts: VecDeque::new(),
+            cli_waiting: VecDeque::new(),
             sessions: HashMap::new(),
             protocol_versions: HashMap::new(),
+            query_tx,
+            query_rx,
+            events: broadcast::channel(EVENTS_BACKLOG).0,
+            radio_state: RadioState::Connecting,
+            last_error: None,
+            next_attempt: None,
+            up_since: None,
+            losses: 0,
+            battery: None,
+            traffic,
+            rx_seq: None,
+            no_stats: false,
         })
     }
 
+    /// Where to ask the core what it sees.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn queries(&self) -> mpsc::UnboundedSender<Query> {
+        self.query_tx.clone()
+    }
+
+    /// Where the core says what changed.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn events(&self) -> broadcast::Sender<Event> {
+        self.events.clone()
+    }
+
+    /// The database, for reading what it keeps.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn state(&self) -> Arc<NodeState> {
+        self.state.clone()
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn set_radio_state(&mut self, state: RadioState) {
+        if self.radio_state != state {
+            self.radio_state = state;
+            self.emit(Event::Radio);
+        }
+    }
+
+    /// The radio came up: clients may be served.
+    fn radio_is_up(&mut self) {
+        self.no_stats = false;
+        self.last_error = None;
+        self.next_attempt = None;
+        self.up_since = Some(chrono::Utc::now().timestamp());
+        self.set_radio_state(RadioState::Syncing);
+        self.radio_up_tx.send_replace(true);
+    }
+
+    /// Answer the panel, from whatever loop the core is in.
+    fn answer(&mut self, query: Query) {
+        match query {
+            Query::Radio(reply) => {
+                let _ = reply.send(self.radio_view());
+            }
+            Query::Connections(reply) => {
+                let channels = self.client_channels.lock().unwrap();
+                let mut views: Vec<ConnectionView> = channels
+                    .iter()
+                    .map(|(id, c)| {
+                        let session = self.sessions.get(id);
+                        ConnectionView {
+                            id: id.get(),
+                            port: c.port,
+                            peer: c.peer,
+                            connected_at: c.connected_at,
+                            app: session.map(|s| s.app_name.clone()),
+                            missed: session.map_or(0, |s| s.pending.len()),
+                        }
+                    })
+                    .collect();
+                views.sort_by_key(|v| v.id);
+                let _ = reply.send(views);
+            }
+            #[cfg(feature = "panel")]
+            Query::Frames(filter, reply) => {
+                let _ = reply.send(self.traffic.frames(&filter));
+            }
+            #[cfg(feature = "panel")]
+            Query::Frame(seq, reply) => {
+                let _ = reply.send(self.traffic.frame(seq));
+            }
+            #[cfg(feature = "panel")]
+            Query::Stats(reply) => {
+                let _ = reply.send(self.traffic.stats());
+            }
+            #[cfg(feature = "panel")]
+            Query::Health(reply) => {
+                let _ = reply.send(self.traffic.health());
+            }
+            #[cfg(feature = "panel")]
+            Query::Hours(reply) => {
+                let _ = reply.send(self.traffic.hours_now());
+            }
+            Query::Command(command, reply) => {
+                let done = self.command(command);
+                let _ = reply.send(done);
+            }
+            Query::Cli(line, reply) => {
+                let _ = reply.send(self.cli(line));
+            }
+        }
+    }
+
+    /// Queue a line for the radio's console, as the panel's own command.
+    fn cli(&mut self, line: String) -> Result<oneshot::Receiver<CliAnswer>, CommandError> {
+        if !matches!(self.radio_state, RadioState::Up | RadioState::Syncing) {
+            return Err(CommandError::RadioDown);
+        }
+        tracing::info!(line = %line, "panel: a line for the radio's console");
+        let mut payload = vec![0x42];
+        payload.extend_from_slice(line.as_bytes());
+        let seq = self.log_to_radio(Origin::Panel, &payload);
+        let (tx, rx) = oneshot::channel();
+        self.cli_waiting.push_back(tx);
+        self.pending_queue.push_back(Queued {
+            client_id: None,
+            payload,
+            seq,
+        });
+        if self.in_flight.is_none() {
+            let _ = self.advance_queue_sync();
+        }
+        Ok(rx)
+    }
+
+    /// Answer whoever waits for the oldest console line of the panel's,
+    /// if what ended was one.
+    fn cli_answered(&mut self, client_id: Option<ClientId>, cmd_code: u8, answer: CliAnswer) {
+        if client_id.is_none()
+            && cmd_code == 0x42
+            && let Some(waiting) = self.cli_waiting.pop_front()
+        {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// Read again what the radio says of itself. Its console reaches the
+    /// same fields as the setters do, so a line may have changed them.
+    fn reread_self(&mut self) {
+        self.pending_queue
+            .push_back(Queued::internal(build_appstart()));
+        self.pending_queue
+            .push_back(Queued::internal(vec![0x16, RADIO_PROTOCOL_VERSION]));
+    }
+
+    /// Queue what the panel asks of the radio, as its own.
+    fn command(&mut self, command: Command) -> Result<(), CommandError> {
+        if !matches!(self.radio_state, RadioState::Up | RadioState::Syncing) {
+            return Err(CommandError::RadioDown);
+        }
+        let with_key = |code: u8, key: &[u8; 32]| {
+            let mut payload = vec![code];
+            payload.extend_from_slice(key);
+            payload
+        };
+        let payload = match command {
+            Command::Resync => {
+                tracing::info!("panel: re-reading the radio's contacts and channels");
+                self.sync_from_radio();
+                self.set_radio_state(RadioState::Syncing);
+                return Ok(());
+            }
+            Command::SetTime => {
+                let now = u32::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+                tracing::info!(time = now, "panel: setting the radio's clock");
+                let mut payload = vec![0x06];
+                payload.extend_from_slice(&now.to_le_bytes());
+                payload
+            }
+            Command::Reboot => {
+                tracing::warn!("panel: rebooting the radio");
+                let mut payload = vec![0x13];
+                payload.extend_from_slice(b"reboot");
+                payload
+            }
+            Command::Advert { flood } => {
+                tracing::info!(flood, "panel: sending the radio's advert");
+                vec![0x07, u8::from(flood)]
+            }
+            Command::RemoveContact(key) => {
+                tracing::info!(key = %hex::encode(key), "panel: removing a contact");
+                with_key(0x0F, &key)
+            }
+            Command::ResetPath(key) => {
+                tracing::info!(key = %hex::encode(key), "panel: resetting the path to a contact");
+                with_key(0x0D, &key)
+            }
+        };
+        let seq = self.log_to_radio(Origin::Panel, &payload);
+        self.pending_queue.push_back(Queued {
+            client_id: None,
+            payload,
+            seq,
+        });
+        if self.in_flight.is_none() {
+            let _ = self.advance_queue_sync();
+        }
+        Ok(())
+    }
+
+    /// Who a client is, as the traffic log names it.
+    fn origin_of(&self, client_id: &ClientId) -> Origin {
+        let port = self
+            .client_channels
+            .lock()
+            .unwrap()
+            .get(client_id)
+            .map(|c| c.port)
+            .or_else(|| self.sessions.get(client_id).map(|s| s.port))
+            .unwrap_or(0);
+        Origin::App {
+            port,
+            app: self.sessions.get(client_id).map(|s| s.app_name.clone()),
+        }
+    }
+
+    /// Log a command to the radio; tell the panel.
+    fn log_to_radio(&mut self, origin: Origin, payload: &[u8]) -> Option<u64> {
+        let seq = self.traffic.command(|| origin, payload);
+        if let Some(seq) = seq {
+            self.emit(Event::Frame(seq));
+        }
+        seq
+    }
+
+    /// Say where the radio frame being handled went.
+    fn delivered(&mut self, to: Option<&ClientId>) {
+        let delivery = match to {
+            Some(cid) => match self.origin_of(cid) {
+                Origin::App { port, app } => Delivery::App { port, app },
+                Origin::Splitter => Delivery::Splitter,
+                Origin::Panel => Delivery::Panel,
+            },
+            None => Delivery::Splitter,
+        };
+        self.traffic.delivered(self.rx_seq, || delivery);
+    }
+
+    fn delivered_to(&mut self, delivery: Delivery) {
+        self.traffic.delivered(self.rx_seq, || delivery);
+    }
+
+    /// Ask the radio its battery and stats, for the panel's health view;
+    /// the answers make a sample (see `on_health_answered`).
+    #[cfg(feature = "panel")]
+    async fn poll_health(&mut self) {
+        let polling = |payload: &[u8]| matches!(payload.first(), Some(0x14 | 0x38));
+        let pending = self
+            .in_flight
+            .as_ref()
+            .is_some_and(|f| f.client_id.is_none() && polling(&f.payload))
+            || self
+                .pending_queue
+                .iter()
+                .any(|q| q.client_id.is_none() && polling(&q.payload));
+        if !matches!(self.radio_state, RadioState::Up | RadioState::Syncing) || pending {
+            return;
+        }
+        self.traffic.begin_sample();
+        self.enqueue_or_dispatch(None, vec![0x14], None).await;
+        if !self.no_stats {
+            for kind in 0..3 {
+                self.enqueue_or_dispatch(None, vec![0x38, kind], None).await;
+            }
+        }
+    }
+
+    /// A command of a health poll was answered: the last one ends the
+    /// sample. A refused GET_STATS is an older firmware: not asked again
+    /// this session.
+    fn on_health_answered(&mut self, done: &InFlight, code: u8) {
+        if done.client_id.is_some() {
+            return;
+        }
+        let last = match done.payload.as_slice() {
+            [0x38, kind] if code == 0x01 => {
+                if !self.no_stats {
+                    tracing::info!(kind, "radio has no GET_STATS, asking only its battery");
+                }
+                self.no_stats = true;
+                self.pending_queue
+                    .retain(|q| !(q.client_id.is_none() && q.payload.first() == Some(&0x38)));
+                true
+            }
+            [0x38, 2] => true,
+            [0x14] => self.no_stats,
+            _ => false,
+        };
+        if last {
+            #[cfg(feature = "panel")]
+            self.traffic.end_sample();
+        }
+    }
+
+    fn radio_view(&self) -> RadioView {
+        let name = |code: u8| {
+            crate::protocol::types::CommandCode::from_byte(code)
+                .map_or_else(|| format!("0x{code:02x}"), |c| c.to_string())
+        };
+        RadioView {
+            backend: BackendSpec::of(&self.config).said(),
+            state: self.radio_state,
+            last_error: self.last_error.clone(),
+            next_attempt: self.next_attempt,
+            up_since: self.up_since,
+            losses: self.losses,
+            self_info: self.self_info_raw.as_deref().and_then(SelfInfo::parse),
+            device_info: self.device_info_raw.as_deref().and_then(DeviceInfo::parse),
+            battery: self.battery,
+            in_flight: self.in_flight.as_ref().map(|f| name(f.cmd_code())),
+            waiting: self.pending_queue.len(),
+        }
+    }
+
+    /// Whether the sync after connecting is still going: an internal read
+    /// of the contacts or of a channel in flight or queued.
+    fn syncing(&self) -> bool {
+        let sync = |client: Option<ClientId>, payload: &[u8]| {
+            client.is_none() && matches!(payload.first(), Some(0x04 | 0x1F))
+        };
+        self.in_flight
+            .as_ref()
+            .is_some_and(|f| sync(f.client_id, &f.payload))
+            || self
+                .pending_queue
+                .iter()
+                .any(|q| sync(q.client_id, &q.payload))
+    }
+
+    /// Say the radio is up, not syncing, once the sync is done.
+    fn note_sync_done(&mut self) {
+        if self.radio_state == RadioState::Syncing && !self.syncing() {
+            self.set_radio_state(RadioState::Up);
+        }
+    }
+
     pub async fn run(&mut self) -> Result<()> {
-        tracing::info!("starting coresplitter (MeshCore client multiplexer + cache)");
+        tracing::info!(
+            version = %crate::cli::version_said(),
+            "starting coresplitter (MeshCore client multiplexer + cache)"
+        );
 
         if let Err(e) = self.connect_backend().await {
             tracing::warn!(
@@ -394,7 +1014,7 @@ impl Core {
             // requests. reconnect_radio() already does this on its own
             // success path, so only the direct-connect branch needs it.
             self.sync_from_radio();
-            self.radio_up_tx.send_replace(true);
+            self.radio_is_up();
         }
 
         // Load persisted blobs from kv_store if not already set (radio offline fallback)
@@ -427,6 +1047,7 @@ impl Core {
             self.client_channels.clone(),
             self.radio_up_tx.subscribe(),
             shutdown_rx,
+            self.events.clone(),
         );
         tokio::spawn(async move {
             if let Err(e) = frontend.run().await {
@@ -443,6 +1064,8 @@ impl Core {
         maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut drain_tick = tokio::time::interval(OFFLINE_DRAIN_INTERVAL);
         drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut health_tick = tokio::time::interval(HEALTH_INTERVAL);
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -457,6 +1080,7 @@ impl Core {
                 Some(cmd) = self.command_rx.recv() => {
                     self.handle_client_command(cmd).await;
                 }
+                Some(query) = self.query_rx.recv() => self.answer(query),
                 data = self.radio_recv_rx.recv() => {
                     match data {
                         Some(payload) => self.handle_radio_rx(payload).await,
@@ -477,11 +1101,19 @@ impl Core {
                 _ = drain_tick.tick(), if self.config.drain_offline => {
                     self.drain_if_unattended().await;
                 }
+                _ = health_tick.tick(), if cfg!(feature = "panel") => {
+                    #[cfg(feature = "panel")]
+                    self.poll_health().await;
+                }
             }
         }
 
         tracing::info!("performing graceful shutdown");
         self.shutdown().await;
+        #[cfg(feature = "panel")]
+        if let Err(e) = self.state.save_hours(&self.traffic.hours_now()).await {
+            tracing::warn!(error = %e, "could not keep the hourly figures");
+        }
 
         Ok(())
     }
@@ -494,10 +1126,7 @@ impl Core {
         let full_sync_pending = self.in_flight.as_ref().is_some_and(|f| f.payload == [0x04])
             || self.pending_queue.iter().any(|q| q.payload == [0x04]);
         if retention.contacts_days > 0 && !full_sync_pending {
-            self.pending_queue.push_back(Queued {
-                client_id: None,
-                payload: vec![0x04],
-            });
+            self.pending_queue.push_back(Queued::internal(vec![0x04]));
             if self.in_flight.is_none() {
                 self.advance_queue().await;
             }
@@ -508,6 +1137,7 @@ impl Core {
                 raw_rx = stats.raw_rx,
                 contacts = stats.contacts,
                 clients = stats.clients,
+                hours = stats.hours,
                 "database maintenance done"
             ),
             Err(e) => tracing::warn!(error = %e, "database maintenance failed"),
@@ -526,37 +1156,15 @@ impl Core {
     }
 
     async fn connect_backend(&mut self) -> Result<()> {
-        let radio = match self.config.backend_type {
-            BackendType::Serial => {
-                let port = self
-                    .config
-                    .serial_port
-                    .as_ref()
-                    .context("serial port not specified")?;
-                tracing::info!(port = %port, baud = self.config.serial_baud, "connecting to radio via serial");
-                backend::serial::connect(port, self.config.serial_baud).await?
-            }
-            BackendType::Ble => {
-                let addr = self
-                    .config
-                    .ble_address
-                    .as_ref()
-                    .context("BLE address not specified")?;
-                tracing::info!(addr = %addr, "connecting to radio via BLE");
-                #[cfg(not(feature = "ble"))]
-                anyhow::bail!("BLE support not compiled (rebuild with --features ble)");
-                #[cfg(feature = "ble")]
-                backend::ble::connect(addr, &self.config.ble_pin).await?
-            }
-            BackendType::Tcp => {
-                let host = self
-                    .config
-                    .tcp_backend_host
-                    .as_ref()
-                    .context("TCP backend host not specified")?;
-                let port = self.config.tcp_backend_port;
-                tracing::info!(host = %host, port = %port, "connecting to radio via TCP");
-                backend::tcp::connect(host, port).await?
+        self.set_radio_state(RadioState::Connecting);
+        // Opening may take long (a TCP host that does not answer): the
+        // panel is answered meanwhile.
+        let open = BackendSpec::of(&self.config).open();
+        tokio::pin!(open);
+        let radio = loop {
+            tokio::select! {
+                radio = &mut open => break radio?,
+                Some(query) = self.query_rx.recv() => self.answer(query),
             }
         };
 
@@ -597,23 +1205,31 @@ impl Core {
     }
 
     async fn reconnect_radio(&mut self) {
+        if self.up_since.take().is_some() {
+            self.losses += 1;
+        }
+        if self.last_error.is_none() {
+            self.last_error = Some("radio lost".into());
+        }
         self.radio_send_tx = None;
         // Close the frontend: without a radio we have nothing honest to
         // offer, and MeshCore has no "unavailable" frame to say so.
         self.radio_up_tx.send_replace(false);
 
         // Fail any request that was in flight when the radio dropped.
-        if let Some(f) = self.in_flight.take()
-            && let Some(cid) = f.client_id
-        {
-            self.send_to_client(&cid, vec![0x01, 0x01]);
+        if let Some(f) = self.in_flight.take() {
+            match f.client_id {
+                Some(cid) => self.send_to_client(&cid, vec![0x01, 0x01]),
+                None => self.cli_answered(None, f.cmd_code(), CliAnswer::Lost),
+            }
         }
         // A new link owes nothing for commands sent on the old one.
         self.ghosts.clear();
         // Fail all queued client requests; discard internal sync entries.
         while let Some(q) = self.pending_queue.pop_front() {
-            if let Some(cid) = q.client_id {
-                self.send_to_client(&cid, vec![0x01, 0x01]);
+            match q.client_id {
+                Some(cid) => self.send_to_client(&cid, vec![0x01, 0x01]),
+                None => self.cli_answered(None, q.payload[0], CliAnswer::Lost),
             }
         }
 
@@ -623,18 +1239,27 @@ impl Core {
         tracing::warn!("starting radio reconnection loop");
 
         loop {
-            tokio::select! {
-                biased;
-                _ = self.shutdown_rx.changed() => {
-                    if *self.shutdown_rx.borrow() {
-                        tracing::info!("shutdown during reconnection, aborting");
-                        let (_, dummy_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                        self.radio_recv_rx = dummy_rx;
-                        return;
+            self.next_attempt = Some(chrono::Utc::now().timestamp() + delay.as_secs() as i64);
+            self.set_radio_state(RadioState::Waiting);
+            self.emit(Event::Radio);
+            let deadline = time::sleep(delay);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown_rx.changed() => {
+                        if *self.shutdown_rx.borrow() {
+                            tracing::info!("shutdown during reconnection, aborting");
+                            let (_, dummy_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                            self.radio_recv_rx = dummy_rx;
+                            return;
+                        }
                     }
+                    _ = &mut deadline => break,
+                    Some(query) = self.query_rx.recv() => self.answer(query),
                 }
-                _ = time::sleep(delay) => {}
             }
+            self.next_attempt = None;
 
             tracing::info!(
                 delay_secs = delay.as_secs(),
@@ -648,7 +1273,7 @@ impl Core {
                         Ok(()) => {
                             tracing::info!("radio re-initialized successfully");
                             self.sync_from_radio();
-                            self.radio_up_tx.send_replace(true);
+                            self.radio_is_up();
                             return;
                         }
                         Err(e) => {
@@ -656,12 +1281,14 @@ impl Core {
                                 error = format_args!("{e:#}"),
                                 "re-initialization failed, will retry"
                             );
+                            self.last_error = Some(format!("{e:#}"));
                             self.radio_send_tx = None;
                         }
                     }
                 }
                 Err(e) => {
                     tracing::warn!(error = format_args!("{e:#}"), "reconnection failed");
+                    self.last_error = Some(format!("{e:#}"));
                 }
             }
 
@@ -697,6 +1324,7 @@ impl Core {
                 _ = self.shutdown_rx.changed() => {
                     anyhow::bail!("shutdown during radio initialization");
                 }
+                Some(query) = self.query_rx.recv() => self.answer(query),
                 data = self.radio_recv_rx.recv() => {
                     match data {
                         Some(payload) if !payload.is_empty() && payload[0] == 0x05 => {
@@ -744,6 +1372,7 @@ impl Core {
                 _ = self.shutdown_rx.changed() => {
                     anyhow::bail!("shutdown during device query");
                 }
+                Some(query) = self.query_rx.recv() => self.answer(query),
                 data = self.radio_recv_rx.recv() => {
                     match data {
                         Some(payload) if !payload.is_empty() && payload[0] == 0x0D => {
@@ -773,15 +1402,10 @@ impl Core {
         // Enqueue through the normal serialization path so sync responses
         // can never interleave with in-flight client requests.
         // client_id=None: responses are cached but not forwarded to any client.
-        self.pending_queue.push_back(Queued {
-            client_id: None,
-            payload: vec![0x04],
-        });
+        self.pending_queue.push_back(Queued::internal(vec![0x04]));
         for idx in 0..self.max_channels {
-            self.pending_queue.push_back(Queued {
-                client_id: None,
-                payload: vec![0x1F, idx],
-            });
+            self.pending_queue
+                .push_back(Queued::internal(vec![0x1F, idx]));
         }
         // Kick off the first entry if the radio is idle.
         if self.in_flight.is_none() {
@@ -798,14 +1422,28 @@ impl Core {
             {
                 continue;
             }
+            let seq = match next.seq {
+                Some(seq) => Some(seq),
+                None if next.client_id.is_none() => {
+                    self.log_to_radio(Origin::Splitter, &next.payload)
+                }
+                None => None,
+            };
             let tx = self.radio_send_tx.as_ref()?;
             if tx.send(next.payload.clone()).is_err() {
                 if let Some(cid) = next.client_id {
                     self.send_to_client(&cid, vec![0x01, 0x01]);
                 }
+                self.traffic.settle(seq, Outcome::Dropped);
                 return None;
             }
+            // A reboot is never answered: the link drops instead.
+            if next.payload[0] == 0x13 && next.client_id.is_none() {
+                self.traffic.settle(seq, Outcome::Ok);
+                continue;
+            }
             self.in_flight = Some(InFlight {
+                seq,
                 client_id: next.client_id,
                 last_activity: Instant::now(),
                 sent_unix: chrono::Utc::now().timestamp(),
@@ -852,8 +1490,11 @@ impl Core {
         {
             self.protocol_versions.insert(cmd.client_id, version);
         }
+        // Logged once its APP_START named it, so that one counts as its own.
+        let seq = self.log_to_radio(self.origin_of(&cmd.client_id), &cmd.payload);
         // Messages missed while offline are served before asking the radio.
         if cmd_code == 0x0A && self.replay_next_missed(&cmd.client_id).await {
+            self.traffic.settle(seq, Outcome::Cached);
             return;
         }
 
@@ -865,6 +1506,7 @@ impl Core {
             if cmd_code == 0x01 {
                 self.notify_missed(&cmd.client_id);
             }
+            self.traffic.settle(seq, Outcome::Cached);
             return;
         }
 
@@ -875,7 +1517,8 @@ impl Core {
         } else {
             cmd.payload
         };
-        self.enqueue_or_dispatch(Some(cmd.client_id), payload).await;
+        self.enqueue_or_dispatch(Some(cmd.client_id), payload, seq)
+            .await;
     }
 
     /// Returns true if the command was fully served from cache without
@@ -951,12 +1594,21 @@ impl Core {
     /// The reads the cache can answer keep their place: the sync is filling
     /// the very entries that answer them, and `advance_queue` tries the cache
     /// again when their turn comes, so they never reach the radio at all.
-    async fn enqueue_or_dispatch(&mut self, client_id: Option<ClientId>, payload: Vec<u8>) {
+    async fn enqueue_or_dispatch(
+        &mut self,
+        client_id: Option<ClientId>,
+        payload: Vec<u8>,
+        seq: Option<u64>,
+    ) {
         if self.in_flight.is_none() {
-            self.dispatch_to_radio(client_id, payload).await;
+            self.dispatch_to_radio(client_id, payload, seq).await;
             return;
         }
-        let entry = Queued { client_id, payload };
+        let entry = Queued {
+            client_id,
+            payload,
+            seq,
+        };
         if client_id.is_some()
             && !cache_served_command(entry.payload[0])
             && let Some(pos) = self
@@ -974,14 +1626,34 @@ impl Core {
     /// On forward failure replies ERROR to the originating client (if any)
     /// and leaves the slot free. On success performs post-forward side
     /// effects (echo synthesis for SEND_*, cache invalidation for setters).
-    async fn dispatch_to_radio(&mut self, client_id: Option<ClientId>, payload: Vec<u8>) {
+    async fn dispatch_to_radio(
+        &mut self,
+        client_id: Option<ClientId>,
+        payload: Vec<u8>,
+        seq: Option<u64>,
+    ) {
         let cmd_code = payload[0];
+        // The splitter's own commands are logged as they go to the radio;
+        // the apps', as they arrive.
+        let seq = match seq {
+            Some(seq) => Some(seq),
+            None if client_id.is_none() => self.log_to_radio(Origin::Splitter, &payload),
+            None => None,
+        };
 
         if let Err(e) = self.send_to_radio(&payload).await {
             tracing::warn!(error = %e, cmd = format_args!("0x{cmd_code:02x}"), "forward failed");
-            if let Some(cid) = client_id {
-                self.send_to_client(&cid, vec![0x01, 0x01]);
+            match client_id {
+                Some(cid) => self.send_to_client(&cid, vec![0x01, 0x01]),
+                None => self.cli_answered(None, cmd_code, CliAnswer::Lost),
             }
+            self.traffic.settle(seq, Outcome::Dropped);
+            return;
+        }
+
+        // A reboot is never answered: the link drops instead.
+        if cmd_code == 0x13 && client_id.is_none() {
+            self.traffic.settle(seq, Outcome::Ok);
             return;
         }
 
@@ -989,6 +1661,7 @@ impl Core {
             0x20 if payload.len() > 1 => {
                 let idx = payload[1] as i64;
                 let _ = self.state.delete_channel(idx).await;
+                self.emit(Event::Channels);
             }
             // Setters that mutate a cached blob. Clearing it means the next
             // client to ask re-reads it from the radio.
@@ -1010,6 +1683,7 @@ impl Core {
         }
 
         self.in_flight = Some(InFlight {
+            seq,
             client_id,
             last_activity: Instant::now(),
             sent_unix: chrono::Utc::now().timestamp(),
@@ -1052,15 +1726,13 @@ impl Core {
                 if let Err(e) = self.state.delete_contact(&payload[1..33]).await {
                     tracing::warn!(error = %e, "failed to delete cached contact");
                 }
+                self.emit(Event::Contacts);
             }
             // ADD_UPDATE_CONTACT, RESET_PATH: [cmd, pubkey(32), ...]
             0x09 | 0x0D if payload.len() >= 33 => self.queue_contact_refresh(&payload[1..33]),
             // IMPORT_CONTACT takes an advert blob; the key isn't at a fixed
             // offset, so re-read the whole list.
-            0x12 => self.pending_queue.push_back(Queued {
-                client_id: None,
-                payload: vec![0x04],
-            }),
+            0x12 => self.pending_queue.push_back(Queued::internal(vec![0x04])),
             // SET_ADVERT_NAME: [cmd, name]; the firmware keeps 31 bytes.
             // Channel echoes carry the name, so keep it current.
             0x08 => {
@@ -1109,10 +1781,7 @@ impl Core {
         let mut payload = Vec::with_capacity(33);
         payload.push(0x1E);
         payload.extend_from_slice(pubkey);
-        self.pending_queue.push_back(Queued {
-            client_id: None,
-            payload,
-        });
+        self.pending_queue.push_back(Queued::internal(payload));
     }
 
     /// Pop and dispatch the next queued command for which the originating
@@ -1125,6 +1794,7 @@ impl Core {
                 && !self.client_is_alive(&cid)
             {
                 tracing::debug!(client = %cid, "dropping queued request: client gone");
+                self.traffic.settle(next.seq, Outcome::Dropped);
                 continue;
             }
             // It missed the cache on arrival, but a sync that was ahead of
@@ -1136,9 +1806,11 @@ impl Core {
                 if next.payload[0] == 0x01 {
                     self.notify_missed(&cid);
                 }
+                self.traffic.settle(next.seq, Outcome::Cached);
                 continue;
             }
-            self.dispatch_to_radio(next.client_id, next.payload).await;
+            self.dispatch_to_radio(next.client_id, next.payload, next.seq)
+                .await;
             if self.in_flight.is_some() {
                 return;
             }
@@ -1215,6 +1887,7 @@ impl Core {
                 flushed: cursor,
             },
         );
+        self.emit(Event::Clients);
     }
 
     /// Tell a freshly identified client it has messages waiting, the same
@@ -1273,6 +1946,7 @@ impl Core {
     async fn store_message(&mut self, msg: NewMessage<'_>) -> Result<()> {
         let id = self.state.insert_message(&msg).await?;
         self.follow_head(id).await;
+        self.emit(Event::Message(id));
         Ok(())
     }
 
@@ -1396,6 +2070,8 @@ impl Core {
                 timestamp: ts,
                 frame: &fake,
                 origin: origin.map(|(port, app)| (*port, app.as_str())),
+                // SEND_MSG: [cmd, type, attempt, timestamp(4), prefix(6), text]
+                to_key: Some(&payload[7..13]),
             })
             .await;
     }
@@ -1439,6 +2115,7 @@ impl Core {
                 timestamp: ts,
                 frame: &fake,
                 origin: origin.map(|(port, app)| (*port, app.as_str())),
+                to_key: None,
             })
             .await;
     }
@@ -1455,6 +2132,7 @@ impl Core {
             return;
         }
         let f = self.in_flight.take().expect("checked Some above");
+        self.traffic.settle(f.seq, Outcome::Timeout);
         if let Some(cid) = f.client_id {
             tracing::warn!(
                 client = %cid,
@@ -1467,6 +2145,7 @@ impl Core {
                 cmd = format_args!("0x{:02x}", f.cmd_code()),
                 "in_flight sync timeout, discarding"
             );
+            self.cli_answered(None, f.cmd_code(), CliAnswer::Silent);
         }
         self.remember_ghost(f);
         self.advance_queue().await;
@@ -1536,7 +2215,12 @@ impl Core {
     }
 
     fn send_to_client(&self, client_id: &ClientId, payload: Vec<u8>) {
-        let client_tx = self.client_channels.lock().unwrap().get(client_id).cloned();
+        let client_tx = self
+            .client_channels
+            .lock()
+            .unwrap()
+            .get(client_id)
+            .map(|c| c.tx.clone());
         if let Some(tx) = client_tx {
             let payload = match message_frame_for(self.protocol_version(client_id), &payload) {
                 Cow::Borrowed(_) => payload,
@@ -1548,7 +2232,7 @@ impl Core {
 
     fn broadcast_to_others(&self, exclude: Option<&ClientId>, payload: &[u8]) {
         let channels = self.client_channels.lock().unwrap();
-        for (id, tx) in channels.iter() {
+        for (id, ClientConn { tx, .. }) in channels.iter() {
             if let Some(exclude_id) = exclude
                 && id == exclude_id
             {
@@ -1579,12 +2263,12 @@ impl Core {
             && let Some(DecodedValue::Integer(n)) = decoded.get("max_channels")
         {
             let max = (*n).min(255) as u8;
+            if max > 0 && (!self.max_channels_told || max != self.max_channels) {
+                tracing::info!(max_channels = max, "radio reports max channels");
+                self.max_channels_told = true;
+            }
             if max > 0 {
                 self.max_channels = max;
-                tracing::info!(
-                    max_channels = self.max_channels,
-                    "radio reports max channels"
-                );
             }
         }
     }
@@ -1676,7 +2360,7 @@ impl Core {
             return;
         }
         tracing::debug!("no clients connected, fetching queued messages");
-        self.enqueue_or_dispatch(None, vec![0x0A]).await;
+        self.enqueue_or_dispatch(None, vec![0x0A], None).await;
     }
 
     async fn handle_radio_rx(&mut self, payload: Vec<u8>) {
@@ -1686,6 +2370,10 @@ impl Core {
 
         let resp_code = payload[0];
         self.log_event("<-", resp_code, &payload);
+        self.rx_seq = self.traffic.radio_frame(&payload);
+        if let Some(seq) = self.rx_seq {
+            self.emit(Event::Frame(seq));
+        }
 
         self.cache_response(resp_code, &payload).await;
 
@@ -1697,6 +2385,7 @@ impl Core {
         //    nobody: the radio answers in order, so it comes before the
         //    answer to whatever is in flight now.
         if self.try_claim_ghost(resp_code, &payload) {
+            self.delivered_to(Delivery::Nobody);
             return;
         }
         // 2. If the frame completes (or belongs to) the in_flight request,
@@ -1720,6 +2409,7 @@ impl Core {
                 }
             }
             let _ = self.broadcast_tx.send(payload);
+            self.delivered_to(Delivery::Everybody);
             if resp_code == 0x83 {
                 self.drain_if_unattended().await;
             }
@@ -1731,6 +2421,7 @@ impl Core {
         //    everybody: broadcast it like any inbound traffic.
         if matches!(resp_code, 0x07 | 0x08 | 0x10 | 0x11 | 0x1B) {
             let _ = self.broadcast_tx.send(payload);
+            self.delivered_to(Delivery::Everybody);
             return;
         }
         // 6. Any other reply nobody is waiting for: typically the late answer
@@ -1740,6 +2431,7 @@ impl Core {
             code = format_args!("0x{resp_code:02x}"),
             "dropping unsolicited radio response"
         );
+        self.delivered_to(Delivery::Nobody);
     }
 
     /// Match the response against the current in_flight request. Returns
@@ -1766,6 +2458,15 @@ impl Core {
                 elapsed_ms = elapsed.as_millis() as u64,
                 "slow reply from the radio"
             );
+        }
+
+        let command_seq = self.in_flight.as_ref().and_then(|f| f.seq);
+        if !self.traffic.reply_to(self.rx_seq, command_seq) {
+            self.delivered(client_id.as_ref());
+        }
+        if cmd_code == 0x0A && matches!(code, 0x07 | 0x08 | 0x10 | 0x11 | 0x1B) {
+            // A message: every app gets it, the one that asked first.
+            self.delivered_to(Delivery::Everybody);
         }
 
         if let Some(cid) = client_id {
@@ -1806,17 +2507,42 @@ impl Core {
                 && cmd_code == 0x0A
                 && matches!(code, 0x07 | 0x08 | 0x10 | 0x11 | 0x1B)
             {
-                self.pending_queue.push_front(Queued {
-                    client_id: None,
-                    payload: vec![0x0A],
-                });
+                self.pending_queue.push_front(Queued::internal(vec![0x0A]));
             }
+            let outcome = match code {
+                0x01 => Outcome::Error {
+                    code: payload.get(1).copied().unwrap_or(0),
+                },
+                0x06 => Outcome::Sent,
+                // The sends the firmware answers with OK rather than SENT:
+                // channel text and data, advert, raw data, control data and
+                // raw packet.
+                0x00 if matches!(cmd_code, 0x03 | 0x07 | 0x19 | 0x37 | 0x3E | 0x41) => {
+                    Outcome::Sent
+                }
+                _ => Outcome::Ok,
+            };
+            self.traffic.settle(done.seq, outcome);
+            if cmd_code == 0x42 {
+                let answer = match code {
+                    0x01 => CliAnswer::Refused(payload.get(1).copied().unwrap_or(0)),
+                    _ => CliAnswer::Reply(
+                        String::from_utf8_lossy(&payload[1..])
+                            .trim_end_matches('\0')
+                            .to_owned(),
+                    ),
+                };
+                self.cli_answered(client_id, cmd_code, answer);
+                self.reread_self();
+            }
+            self.on_health_answered(&done, code);
             if code != 0x01 {
                 self.on_command_accepted(&done).await;
             } else {
                 self.on_command_refused(&done, payload);
             }
             self.advance_queue().await;
+            self.note_sync_done();
         } else if let Some(f) = self.in_flight.as_mut() {
             f.last_activity = Instant::now();
         }
@@ -1834,6 +2560,7 @@ impl Core {
             return false;
         };
         self.send_to_client(&client_id, payload.to_vec());
+        self.delivered(Some(&client_id));
         true
     }
 
@@ -1869,18 +2596,33 @@ impl Core {
                 {
                     tracing::warn!(error = %e, "failed to cache contact");
                 }
+                self.emit(Event::Contacts);
             }
             0x05 => {
                 let blob = payload.to_vec();
                 let _ = self.state.kv_set("self_info_raw", &blob).await;
                 self.extract_radio_identity(&blob);
                 self.self_info_raw = Some(blob);
+                self.emit(Event::Radio);
             }
             0x0D => {
                 let blob = payload.to_vec();
                 let _ = self.state.kv_set("device_info_raw", &blob).await;
                 self.extract_max_channels(&blob);
                 self.device_info_raw = Some(blob);
+                self.emit(Event::Radio);
+            }
+            0x0C => {
+                if let Some(battery) = Battery::parse(payload) {
+                    self.battery = Some((chrono::Utc::now().timestamp(), battery));
+                    self.traffic.battery(battery);
+                    self.emit(Event::Radio);
+                }
+            }
+            0x18 => {
+                if let Some(stats) = crate::protocol::info::Stats::parse(payload) {
+                    self.traffic.radio_stats(stats);
+                }
             }
             0x07 => {
                 if let Some(decoded) = decode_response_payload(code, payload) {
@@ -1913,6 +2655,7 @@ impl Core {
                             timestamp: ts,
                             frame: payload,
                             origin: None,
+                            to_key: None,
                         })
                         .await
                     {
@@ -1950,6 +2693,7 @@ impl Core {
                             timestamp: ts,
                             frame: payload,
                             origin: None,
+                            to_key: None,
                         })
                         .await
                     {
@@ -1976,6 +2720,7 @@ impl Core {
                         timestamp: ts,
                         frame: payload,
                         origin: None,
+                        to_key: None,
                     })
                     .await
                 {
@@ -1999,6 +2744,7 @@ impl Core {
                         timestamp: ts,
                         frame: payload,
                         origin: None,
+                        to_key: None,
                     })
                     .await
                 {
@@ -2019,6 +2765,7 @@ impl Core {
                         timestamp: chrono::Utc::now().timestamp(),
                         frame: payload,
                         origin: None,
+                        to_key: None,
                     })
                     .await
                 {
@@ -2041,6 +2788,7 @@ impl Core {
                 {
                     tracing::warn!(error = %e, "failed to cache channel info");
                 }
+                self.emit(Event::Channels);
             }
             _ => {}
         }
@@ -2114,7 +2862,7 @@ impl Core {
             };
 
             if let Ok(json) = serde_json::to_string(&event) {
-                tracing::info!("{json}");
+                tracing::info!(target: FRAMES, "{json}");
             }
         } else {
             let msg = build_event_msg(
@@ -2124,10 +2872,14 @@ impl Core {
                 payload,
                 self.config.event_log_level,
             );
-            tracing::info!("{msg}");
+            tracing::info!(target: FRAMES, "{msg}");
         }
     }
 }
+
+/// Where each frame is logged: the console shows them, the panel's
+/// activity leaves them to its traffic view.
+pub const FRAMES: &str = "coresplitter::frames";
 
 fn sanitize(msg: &str) -> String {
     msg.chars()
@@ -2197,6 +2949,32 @@ fn build_appstart() -> Vec<u8> {
     payload.extend_from_slice(&[0; 6]);
     payload.extend_from_slice(app_name);
     payload
+}
+
+/// Write the panel's hourly figures every few minutes, so a restart loses
+/// only the last ones; the core writes them once more as it stops.
+#[cfg(feature = "panel")]
+async fn hours_loop(
+    state: Arc<NodeState>,
+    queries: mpsc::UnboundedSender<Query>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(HOURS_SAVE_INTERVAL) => {}
+            _ = shutdown_rx.wait_for(|stop| *stop) => return,
+        }
+        let (reply, answer) = oneshot::channel();
+        if queries.send(Query::Hours(reply)).is_err() {
+            return;
+        }
+        let Ok(hours) = answer.await else {
+            continue;
+        };
+        if let Err(e) = state.save_hours(&hours).await {
+            tracing::warn!(error = %e, "could not keep the hourly figures");
+        }
+    }
 }
 
 #[cfg(test)]

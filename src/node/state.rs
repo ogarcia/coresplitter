@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqlitePoolOptions};
@@ -33,6 +33,9 @@ const REPLAYABLE_TO: &str = "frame IS NOT NULL \
 
 pub struct NodeState {
     pool: SqlitePool,
+    /// Where it lives, for its backups.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    path: PathBuf,
 }
 
 impl NodeState {
@@ -57,7 +60,10 @@ impl NodeState {
             .await
             .context("failed to open SQLite database")?;
 
-        let state = Self { pool };
+        let state = Self {
+            pool,
+            path: path.to_path_buf(),
+        };
 
         state.migrate().await?;
         Ok(state)
@@ -147,6 +153,25 @@ impl NodeState {
         .execute(&self.pool)
         .await?;
 
+        // The panel's figures, an hour a row, written as the hour goes.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS hours (
+                start INTEGER PRIMARY KEY,
+                heard INTEGER NOT NULL,
+                sent INTEGER NOT NULL,
+                battery_sum REAL NOT NULL,
+                battery_n INTEGER NOT NULL,
+                util_sum REAL NOT NULL,
+                util_n INTEGER NOT NULL,
+                air_sum REAL NOT NULL,
+                air_n INTEGER NOT NULL,
+                noise_sum REAL NOT NULL,
+                noise_n INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
         self.add_column_if_missing("contacts", "raw", "BLOB")
             .await?;
         // When the radio last reported the contact (unix secs, local clock).
@@ -165,6 +190,11 @@ impl NodeState {
         self.add_column_if_missing("messages", "origin_port", "INTEGER")
             .await?;
         self.add_column_if_missing("messages", "origin_app", "TEXT")
+            .await?;
+        // Whom a direct message an app sent went to, the first bytes of its
+        // key: the copy the other apps get names only the radio, as its
+        // sender. NULL for the rest, and for rows from older versions.
+        self.add_column_if_missing("messages", "to_key", "BLOB")
             .await?;
 
         // auto_vacuum only takes effect on a database without tables, or
@@ -268,8 +298,8 @@ impl NodeState {
         let result = sqlx::query(
             "INSERT INTO messages
                  (msg_type, from_key, channel_idx, text, timestamp, received_at, frame,
-                  origin_port, origin_app)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  origin_port, origin_app, to_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(msg.msg_type)
         .bind(msg.from_key)
@@ -280,6 +310,7 @@ impl NodeState {
         .bind(msg.frame)
         .bind(msg.origin.map(|(port, _)| i64::from(port)))
         .bind(msg.origin.map(|(_, app)| app))
+        .bind(msg.to_key)
         .execute(&self.pool)
         .await?;
         Ok(result.last_insert_rowid())
@@ -484,6 +515,14 @@ impl NodeState {
                 .rows_affected();
         }
 
+        if retention.hours_days > 0 {
+            stats.hours = sqlx::query("DELETE FROM hours WHERE start < ?1")
+                .bind(cutoff(retention.hours_days))
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        }
+
         sqlx::query("PRAGMA incremental_vacuum")
             .execute(&self.pool)
             .await?;
@@ -508,6 +547,305 @@ impl NodeState {
     }
 }
 
+/// What the panel reads of the database; written only by the core.
+#[cfg(feature = "panel")]
+impl NodeState {
+    /// The contacts kept, with when the radio last reported each.
+    pub async fn panel_contacts(&self) -> Result<Vec<KeptContact>> {
+        Ok(sqlx::query_as(
+            "SELECT public_key, name, contact_type, last_advert, lat, lon, raw, seen_at
+             FROM contacts ORDER BY name COLLATE NOCASE",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Messages kept, newest first, older than `before` if given.
+    pub async fn recent_messages(
+        &self,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<KeptMessage>> {
+        Ok(sqlx::query_as(
+            "SELECT id, msg_type, from_key, channel_idx, text, timestamp,
+                    COALESCE(received_at, timestamp) AS received_at,
+                    origin_port, origin_app, to_key
+             FROM messages WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The app identities remembered, with how many messages each would
+    /// get on its next connection.
+    pub async fn known_clients(&self) -> Result<Vec<KnownClient>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT c.port, c.app_name, c.last_seen_id, c.last_connected_at,
+                    (SELECT COUNT(*) FROM messages
+                     WHERE id > c.last_seen_id AND {}) AS missed
+             FROM clients c ORDER BY c.port, c.app_name",
+            REPLAYABLE_TO
+                .replace("?2", "c.port")
+                .replace("?3", "c.app_name")
+        ))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Write these hours as they are now, over what was kept of them.
+    pub async fn save_hours(&self, hours: &[HourRow]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for h in hours {
+            sqlx::query(
+                "INSERT INTO hours (start, heard, sent, battery_sum, battery_n,
+                     util_sum, util_n, air_sum, air_n, noise_sum, noise_n)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(start) DO UPDATE SET
+                     heard = excluded.heard, sent = excluded.sent,
+                     battery_sum = excluded.battery_sum, battery_n = excluded.battery_n,
+                     util_sum = excluded.util_sum, util_n = excluded.util_n,
+                     air_sum = excluded.air_sum, air_n = excluded.air_n,
+                     noise_sum = excluded.noise_sum, noise_n = excluded.noise_n",
+            )
+            .bind(h.start)
+            .bind(h.heard)
+            .bind(h.sent)
+            .bind(h.battery_sum)
+            .bind(h.battery_n)
+            .bind(h.util_sum)
+            .bind(h.util_n)
+            .bind(h.air_sum)
+            .bind(h.air_n)
+            .bind(h.noise_sum)
+            .bind(h.noise_n)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The hours kept from `since` (unix time) on, added up in spans of
+    /// `step` seconds that start at multiples of it, shifted by `offset`
+    /// seconds (a time zone's, for days that start at local midnight).
+    /// Oldest first; spans with no hour kept are left out.
+    pub async fn hours(&self, since: i64, step: i64, offset: i64) -> Result<Vec<HourRow>> {
+        let step = step.max(3600);
+        Ok(sqlx::query_as(
+            "SELECT ((start + ?3) / ?2) * ?2 - ?3 AS start,
+                    SUM(heard) AS heard, SUM(sent) AS sent,
+                    SUM(battery_sum) AS battery_sum, SUM(battery_n) AS battery_n,
+                    SUM(util_sum) AS util_sum, SUM(util_n) AS util_n,
+                    SUM(air_sum) AS air_sum, SUM(air_n) AS air_n,
+                    SUM(noise_sum) AS noise_sum, SUM(noise_n) AS noise_n
+             FROM hours WHERE start >= ?1
+             GROUP BY 1 ORDER BY 1",
+        )
+        .bind(since)
+        .bind(step)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The first hour kept, if any.
+    pub async fn first_hour(&self) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar("SELECT MIN(start) FROM hours")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Delete kept messages: those that arrived before `before` (unix
+    /// time), all if not given; only a channel's, or only those a contact
+    /// sent (by its key, of which messages keep the first six bytes).
+    pub async fn delete_messages(
+        &self,
+        before: Option<i64>,
+        channel: Option<i64>,
+        contact: Option<&[u8]>,
+    ) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM messages WHERE COALESCE(received_at, timestamp) < ?1
+                AND (?2 IS NULL OR channel_idx = ?2)
+                AND (?3 IS NULL OR (msg_type = 'contact' AND from_key = ?3))",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(channel)
+        .bind(contact.map(|k| &k[..k.len().min(6)]))
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Forget an app identity: if it comes back it is treated as new.
+    /// Returns whether there was one.
+    pub async fn forget_client(&self, port: u16, app_name: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("DELETE FROM clients WHERE port = ?1 AND app_name = ?2")
+                .bind(i64::from(port))
+                .bind(app_name)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
+    }
+
+    /// Rebuild the database, giving back all the space freed.
+    pub async fn vacuum(&self) -> Result<()> {
+        sqlx::query("VACUUM").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// A consistent copy of the whole database, as a file's bytes. It is
+    /// written next to the database (or in the temporary directory for one
+    /// in memory) and taken away once read.
+    pub async fn backup(&self) -> Result<Vec<u8>> {
+        let dir = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let copy = dir.join(format!(
+            "state.db.backup-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        sqlx::query("VACUUM INTO ?1")
+            .bind(copy.to_string_lossy().into_owned())
+            .execute(&self.pool)
+            .await
+            .context("failed to copy the database")?;
+        let bytes = tokio::fs::read(&copy).await;
+        let _ = tokio::fs::remove_file(&copy).await;
+        Ok(bytes?)
+    }
+
+    /// How big the database is and what it holds.
+    pub async fn stats(&self) -> Result<DbStats> {
+        let pragma = |name: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(&format!("PRAGMA {name}"))
+                .fetch_one(&self.pool)
+                .await
+        };
+        let count = |table: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&self.pool)
+                .await
+        };
+        let page = pragma("page_size").await?;
+        let (oldest, newest): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT MIN(COALESCE(received_at, timestamp)), MAX(COALESCE(received_at, timestamp))
+             FROM messages",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let (hours, first_hour): (i64, Option<i64>) =
+            sqlx::query_as("SELECT COUNT(*), MIN(start) FROM hours")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(DbStats {
+            hours,
+            first_hour,
+            size: pragma("page_count").await? * page,
+            free: pragma("freelist_count").await? * page,
+            contacts: count("contacts").await?,
+            channels: count("channels").await?,
+            messages: count("messages").await?,
+            oldest,
+            newest,
+            raw_rx: count("raw_rx").await?,
+            clients: count("clients").await?,
+        })
+    }
+}
+
+/// A contact as the database keeps it.
+#[cfg(feature = "panel")]
+#[derive(Debug, Clone, FromRow)]
+pub struct KeptContact {
+    pub public_key: Vec<u8>,
+    pub name: String,
+    pub contact_type: i64,
+    pub last_advert: Option<i64>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub raw: Option<Vec<u8>>,
+    pub seen_at: Option<i64>,
+}
+
+/// A message as the database keeps it.
+#[cfg(feature = "panel")]
+#[derive(Debug, Clone, FromRow)]
+pub struct KeptMessage {
+    pub id: i64,
+    pub msg_type: String,
+    pub from_key: Option<Vec<u8>>,
+    pub channel_idx: Option<i64>,
+    pub text: String,
+    pub timestamp: i64,
+    pub received_at: i64,
+    pub origin_port: Option<i64>,
+    pub origin_app: Option<String>,
+    pub to_key: Option<Vec<u8>>,
+}
+
+/// An app identity the database remembers.
+#[cfg(feature = "panel")]
+#[derive(Debug, Clone, FromRow)]
+pub struct KnownClient {
+    pub port: i64,
+    pub app_name: String,
+    pub last_seen_id: i64,
+    pub last_connected_at: i64,
+    pub missed: i64,
+}
+
+/// What the database holds, and its size in bytes.
+#[cfg(feature = "panel")]
+#[derive(Debug, Clone)]
+pub struct DbStats {
+    pub size: i64,
+    pub free: i64,
+    pub contacts: i64,
+    pub channels: i64,
+    pub messages: i64,
+    pub oldest: Option<i64>,
+    pub newest: Option<i64>,
+    pub raw_rx: i64,
+    pub clients: i64,
+    pub hours: i64,
+    pub first_hour: Option<i64>,
+}
+
+/// What an hour (or a longer span, when added up) of traffic and radio
+/// health came to. Measures are kept as a sum and a count, so spans add
+/// up and the average is the sum over the count. A span with no row is
+/// one the splitter was not running in.
+#[cfg(feature = "panel")]
+#[derive(Debug, Clone, Default, PartialEq, FromRow)]
+pub struct HourRow {
+    /// Unix time it starts at.
+    pub start: i64,
+    /// Packets the radio heard, and took to send for the apps and the panel.
+    pub heard: i64,
+    pub sent: i64,
+    /// Battery, volts.
+    pub battery_sum: f64,
+    pub battery_n: i64,
+    /// Airtime spent receiving, percent: how busy the channel is.
+    pub util_sum: f64,
+    pub util_n: i64,
+    /// Airtime spent sending, percent.
+    pub air_sum: f64,
+    pub air_n: i64,
+    /// Noise floor, dBm.
+    pub noise_sum: f64,
+    pub noise_n: i64,
+}
+
 /// A message to store: decoded fields plus the frame clients saw.
 pub struct NewMessage<'a> {
     pub msg_type: &'a str,
@@ -519,6 +857,9 @@ pub struct NewMessage<'a> {
     pub frame: &'a [u8],
     /// (port, app name) of the client that sent it through the proxy.
     pub origin: Option<(u16, &'a str)>,
+    /// For a direct message an app sent, the first bytes of its
+    /// recipient's key.
+    pub to_key: Option<&'a [u8]>,
 }
 
 /// What a client connecting for the first time gets replayed.
@@ -561,6 +902,8 @@ pub struct Retention {
     pub raw_rx_days: u32,
     pub contacts_days: u32,
     pub clients_days: u32,
+    /// The panel's hourly figures.
+    pub hours_days: u32,
 }
 
 #[derive(Debug, Default)]
@@ -569,6 +912,7 @@ pub struct PurgeStats {
     pub raw_rx: u64,
     pub contacts: u64,
     pub clients: u64,
+    pub hours: u64,
 }
 
 #[cfg(test)]
@@ -632,6 +976,7 @@ mod tests {
                 timestamp: 0,
                 frame: &[0x08],
                 origin: None,
+                to_key: None,
             })
             .await
             .unwrap();
@@ -644,6 +989,7 @@ mod tests {
                 timestamp: now,
                 frame: &[0x08],
                 origin: None,
+                to_key: None,
             })
             .await
             .unwrap();
@@ -665,6 +1011,7 @@ mod tests {
             raw_rx_days: 7,
             contacts_days: 0,
             clients_days: 0,
+            hours_days: 0,
         };
         let stats = state.maintain(&retention).await.unwrap();
         assert_eq!((stats.messages, stats.raw_rx), (1, 1));
@@ -687,6 +1034,7 @@ mod tests {
             raw_rx_days: 0,
             contacts_days: 30,
             clients_days: 0,
+            hours_days: 0,
         };
         assert_eq!(state.maintain(&retention).await.unwrap().contacts, 0);
         assert_eq!(contact_keys(&state).await, [1]);
@@ -712,6 +1060,7 @@ mod tests {
             raw_rx_days: 0,
             contacts_days: 30,
             clients_days: 0,
+            hours_days: 0,
         };
         assert_eq!(state.maintain(&retention).await.unwrap().contacts, 1);
         assert_eq!(contact_keys(&state).await, [2, 3]);
@@ -747,6 +1096,7 @@ mod tests {
                 timestamp: 0,
                 frame: text.as_bytes(),
                 origin,
+                to_key: None,
             })
             .await
             .unwrap()
@@ -828,9 +1178,90 @@ mod tests {
             raw_rx_days: 0,
             contacts_days: 0,
             clients_days: 180,
+            hours_days: 0,
         };
         assert_eq!(state.maintain(&retention).await.unwrap().clients, 1);
         assert_eq!(state.client_cursor(5000, "old").await.unwrap(), None);
         assert_eq!(state.client_cursor(5000, "recent").await.unwrap(), Some(1));
+    }
+
+    #[cfg(feature = "panel")]
+    #[tokio::test]
+    async fn hours_add_up_in_steps() {
+        const H: i64 = 3600;
+        let state = NodeState::open(":memory:").await.unwrap();
+        let hour = |start, heard, noise: Option<f64>| HourRow {
+            start,
+            heard,
+            noise_sum: noise.unwrap_or(0.0),
+            noise_n: i64::from(noise.is_some()),
+            ..Default::default()
+        };
+        state
+            .save_hours(&[
+                hour(0, 1, Some(-110.0)),
+                hour(H, 2, None),
+                hour(2 * H, 3, Some(-100.0)),
+            ])
+            .await
+            .unwrap();
+        // Written again as the hour goes: the last one counts.
+        state
+            .save_hours(&[hour(2 * H, 5, Some(-100.0))])
+            .await
+            .unwrap();
+
+        let hourly = state.hours(0, H, 0).await.unwrap();
+        assert_eq!(
+            hourly.iter().map(|h| h.heard).collect::<Vec<_>>(),
+            [1, 2, 5]
+        );
+        let two = state.hours(0, 2 * H, 0).await.unwrap();
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].start, two[0].heard, two[0].noise_n), (0, 3, 1));
+        // Shifted an hour, the steps start an hour earlier.
+        let shifted = state.hours(0, 2 * H, H).await.unwrap();
+        assert_eq!(
+            shifted
+                .iter()
+                .map(|h| (h.start, h.heard))
+                .collect::<Vec<_>>(),
+            [(-H, 1), (H, 7)]
+        );
+        assert_eq!(state.first_hour().await.unwrap(), Some(0));
+
+        // Old enough to go, with a retention.
+        let retention = Retention {
+            messages_days: 0,
+            raw_rx_days: 0,
+            contacts_days: 0,
+            clients_days: 0,
+            hours_days: 1,
+        };
+        assert_eq!(state.maintain(&retention).await.unwrap().hours, 3);
+        assert_eq!(state.first_hour().await.unwrap(), None);
+    }
+
+    #[cfg(feature = "panel")]
+    #[tokio::test]
+    async fn a_direct_message_an_app_sent_keeps_whom_it_went_to() {
+        let state = open_temp("to-key").await;
+        state
+            .insert_message(&NewMessage {
+                msg_type: "contact",
+                from_key: Some(&[0xc0, 1, 2, 3, 4, 5]),
+                channel_idx: None,
+                text: "on my way",
+                timestamp: 0,
+                frame: b"on my way",
+                origin: Some((5000, "phone")),
+                to_key: Some(&[0x4f, 6, 7, 8, 9, 10]),
+            })
+            .await
+            .unwrap();
+        store(&state, "heard", None).await;
+        let kept = state.recent_messages(None, 10).await.unwrap();
+        assert_eq!(kept[0].to_key, None);
+        assert_eq!(kept[1].to_key.as_deref(), Some(&[0x4f, 6, 7, 8, 9, 10][..]));
     }
 }
