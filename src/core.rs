@@ -237,6 +237,12 @@ fn cache_served_command(cmd_code: u8) -> bool {
     )
 }
 
+/// CMD_REBOOT as the firmware takes it, "reboot" after the byte: it saves
+/// and reboots without a word. A bare 0x13 is answered ERR.
+fn is_reboot(payload: &[u8]) -> bool {
+    payload.first() == Some(&0x13) && payload[1..].starts_with(b"reboot")
+}
+
 /// Map a command to the shape of the radio's reply, as written by the
 /// companion firmware (examples/companion_radio/MyMesh.cpp).
 fn awaiting_for(payload: &[u8]) -> Awaiting {
@@ -1437,8 +1443,8 @@ impl Core {
                 self.traffic.settle(seq, Outcome::Dropped);
                 return None;
             }
-            // A reboot is never answered: the link drops instead.
-            if next.payload[0] == 0x13 && next.client_id.is_none() {
+            // A reboot is never answered, whoever asks: the link drops instead.
+            if is_reboot(&next.payload) {
                 self.traffic.settle(seq, Outcome::Ok);
                 continue;
             }
@@ -1651,8 +1657,8 @@ impl Core {
             return;
         }
 
-        // A reboot is never answered: the link drops instead.
-        if cmd_code == 0x13 && client_id.is_none() {
+        // A reboot is never answered, whoever asks: the link drops instead.
+        if is_reboot(&payload) {
             self.traffic.settle(seq, Outcome::Ok);
             return;
         }
@@ -2980,6 +2986,15 @@ async fn hours_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_whole_reboot_goes_unanswered() {
+        assert!(is_reboot(b"\x13reboot"));
+        assert!(!is_reboot(&[0x13]));
+        assert!(!is_reboot(b"\x13rebo"));
+        assert!(!is_reboot(b"\x14reboot"));
+        assert!(!is_reboot(&[]));
+    }
 
     #[test]
     fn push_codes_are_the_high_bit_range() {

@@ -139,6 +139,8 @@ class FakeRadio:
 
 
 radio = FakeRadio()
+# The panel's port, when the proxy is built with it.
+PANEL_PORT = None
 
 
 async def _injected(c, text, direct=False):
@@ -841,6 +843,69 @@ async def test_reconnect_tcp(proxy_port):
     await c.close()
 
 
+async def test_radio_reboot(proxy_port):
+    log.info("--- Test 24: The radio rebooted by an app, then by the panel ---")
+    # The firmware reboots on CMD_REBOOT followed by "reboot" and says
+    # nothing: the link drops and the radio is back a few seconds later.
+    async def rebooted(how, trigger) -> bool:
+        c = await connect_client(port=proxy_port)
+        if not await c.appstart():
+            fail(f"{how}: SELF_INFO failed")
+            await c.close()
+            return False
+        before = len(radio.events("power"))
+        await trigger(c)
+        closed = False
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 8:
+            p = await c.recv(1)
+            if p is None:
+                closed = True
+                break
+            if p and p[0] == 0x01:
+                fail(f"{how}: the app was answered ERR, a radio says nothing to a reboot")
+        await c.close()
+        if not closed and len(radio.events("power")) <= before:
+            log.info("  SKIP: this fake-meshcore does not reboot")
+            return False
+        if not closed:
+            fail(f"{how}: the app's connection stayed open through the reboot")
+            return False
+        if len(radio.events("power")) <= before:
+            fail(f"{how}: the link dropped but the radio did not reboot")
+            return False
+        if not await wait_for_port(proxy_port, timeout=30):
+            fail(f"{how}: proxy did not come back after the reboot")
+            return False
+        c = await connect_client(port=proxy_port)
+        r = await c.get_channel(0)
+        await c.close()
+        if r and r[0] == 0x12:
+            ok(f"{how}: the radio rebooted and the proxy came back with it")
+            return True
+        fail(f"{how}: proxy does not answer after the reboot (r={r})")
+        return False
+
+    async def by_app(c):
+        await c.send(b"\x13reboot")
+
+    if not await rebooted("app", by_app):
+        return
+    if PANEL_PORT is None:
+        log.info("  (no panel in this build: its reboot is not tried)")
+        return
+
+    async def by_panel(_c):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{PANEL_PORT}/api/v1/radio/reboot", b"", method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=5) as answer:
+            if answer.status != 202:
+                fail(f"panel: reboot answered {answer.status}")
+
+    await rebooted("panel", by_panel)
+
+
 async def test_request_jumps_sync(proxy_port):
     log.info("--- Test 22: A client request does not wait behind the sync ---")
     # Make the radio slow on GET_CHANNEL and drop its link: the sync the
@@ -1413,11 +1478,10 @@ async def main():
     )
     # Built with `--features panel`, it gets a port of its own for it.
     help_text = subprocess.run([proxy_bin, "--help"], capture_output=True, text=True).stdout
-    panel_args = (
-        ["--panel-listen", f"127.0.0.1:{await find_free_port()}"]
-        if "--panel-listen" in help_text
-        else []
-    )
+    global PANEL_PORT
+    if "--panel-listen" in help_text:
+        PANEL_PORT = await find_free_port()
+    panel_args = ["--panel-listen", f"127.0.0.1:{PANEL_PORT}"] if PANEL_PORT else []
     proxy_proc = await asyncio.create_subprocess_exec(
         proxy_bin,
         "--tcp-backend-host", "127.0.0.1",
@@ -1470,6 +1534,7 @@ async def main():
     await test_late_reply_not_misrouted(proxy_port)
     await test_unconfirmed_message_resent(proxy_port)
     await test_reconnect_tcp(proxy_port)
+    await test_radio_reboot(proxy_port)
     await test_request_jumps_sync(proxy_port)
 
     total = PASS + FAIL
