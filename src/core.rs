@@ -9,7 +9,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{self, Duration};
 
 use crate::backend;
-use crate::frontend::tcp::{ClientCommand, ClientConn, ClientDirectMap, ClientId, TcpFrontend};
+use crate::frontend::tcp::{ClientCommand, ClientDirectMap, ClientId, TcpFrontend};
 use crate::node::state::{Backlog, CachedChannel, CachedContact, NewMessage, NodeState, Retention};
 use crate::protocol::decode::{
     DecodedValue, decode_command_payload, decode_response_payload, format_decoded,
@@ -1984,6 +1984,16 @@ impl Core {
                 self.traffic.settle(next.seq, Outcome::Dropped);
                 continue;
             }
+            // A GET_MSG that waited behind another client's: what that one
+            // brought from the radio is queued for this client now, and
+            // goes before the radio is asked, which may have no more.
+            if let Some(cid) = next.client_id
+                && next.payload[0] == 0x0A
+                && self.replay_next_missed(&cid).await
+            {
+                self.traffic.settle(next.seq, Outcome::Cached);
+                continue;
+            }
             // It missed the cache on arrival, but a sync that was ahead of
             // it may have filled the cache since.
             if let Some(cid) = next.client_id
@@ -2126,25 +2136,48 @@ impl Core {
         served
     }
 
-    /// Persist a message as clients saw it and advance the cursor of every
-    /// connected, caught-up client: they got it live, or sent it.
-    /// `msg.origin` is the client whose SEND_* produced it (None for radio
+    /// Persist a message as clients saw it and hand it to every connected
+    /// client but `has_it`: the one whose GET_MSG brought it from the radio,
+    /// or whose SEND_* it echoes. `msg.origin` is the latter (None for radio
     /// traffic), so the message is never replayed back to that client.
-    async fn store_message(&mut self, msg: NewMessage<'_>) -> Result<()> {
+    async fn store_message(&mut self, msg: NewMessage<'_>, has_it: Option<ClientId>) -> Result<()> {
         let id = self.state.insert_message(&msg).await?;
-        self.follow_head(id).await;
+        self.follow_head(id, msg.frame, has_it);
         self.emit(Event::Message(id));
         Ok(())
     }
 
-    /// Note that every connected, caught-up client was sent message `id`.
-    /// Only in memory: it is persisted once the client proves it read it.
-    async fn follow_head(&mut self, id: i64) {
+    /// Hand message `id` to the connected clients, as the radio would: each
+    /// is told MESSAGES_WAITING and gets it as the answer to its own GET_MSG,
+    /// never written unasked. Apps take a message only as such an answer,
+    /// and drop one that comes on its own.
+    ///
+    /// `has_it` got it already: its cursor follows, only in memory, and is
+    /// persisted once the client proves it read it. A client that never said
+    /// APP_START has no queue, and is written the frame as it comes.
+    fn follow_head(&mut self, id: i64, frame: &[u8], has_it: Option<ClientId>) {
         let channels = self.client_channels.lock().unwrap();
-        for (cid, session) in self.sessions.iter_mut() {
-            if session.pending.is_empty() && channels.contains_key(cid) {
-                session.sent = session.sent.max(id);
+        for (cid, conn) in channels.iter() {
+            let Some(session) = self.sessions.get_mut(cid) else {
+                if Some(*cid) != has_it {
+                    let _ = conn.tx.send(
+                        message_frame_for(
+                            self.protocol_versions.get(cid).copied().unwrap_or(0),
+                            frame,
+                        )
+                        .into_owned(),
+                    );
+                }
+                continue;
+            };
+            if Some(*cid) == has_it {
+                if session.pending.is_empty() {
+                    session.sent = session.sent.max(id);
+                }
+                continue;
             }
+            session.pending.push_back(id);
+            let _ = conn.tx.send(vec![0x83]);
         }
     }
 
@@ -2246,20 +2279,22 @@ impl Core {
         fake.push(msg_type); // txt_type
         fake.extend_from_slice(&payload[3..7]); // timestamp
         fake.extend_from_slice(text.as_bytes());
-        self.broadcast_to_others(Some(sender), &fake);
 
         let _ = self
-            .store_message(NewMessage {
-                msg_type: "contact",
-                from_key: Some(from_key),
-                channel_idx: None,
-                text: &text,
-                timestamp: ts,
-                frame: &fake,
-                origin: origin.map(|(port, app)| (*port, app.as_str())),
-                // SEND_MSG: [cmd, type, attempt, timestamp(4), prefix(6), text]
-                to_key: Some(&payload[7..13]),
-            })
+            .store_message(
+                NewMessage {
+                    msg_type: "contact",
+                    from_key: Some(from_key),
+                    channel_idx: None,
+                    text: &text,
+                    timestamp: ts,
+                    frame: &fake,
+                    origin: origin.map(|(port, app)| (*port, app.as_str())),
+                    // SEND_MSG: [cmd, type, attempt, timestamp(4), prefix(6), text]
+                    to_key: Some(&payload[7..13]),
+                },
+                Some(*sender),
+            )
             .await;
     }
 
@@ -2291,19 +2326,21 @@ impl Core {
         fake.push(0); // txt_type = text
         fake.extend_from_slice(&payload[3..7]); // timestamp
         fake.extend_from_slice(&on_air);
-        self.broadcast_to_others(Some(sender), &fake);
 
         let _ = self
-            .store_message(NewMessage {
-                msg_type: "channel",
-                from_key: Some(from_key),
-                channel_idx: Some(channel),
-                text: &text,
-                timestamp: ts,
-                frame: &fake,
-                origin: origin.map(|(port, app)| (*port, app.as_str())),
-                to_key: None,
-            })
+            .store_message(
+                NewMessage {
+                    msg_type: "channel",
+                    from_key: Some(from_key),
+                    channel_idx: Some(channel),
+                    text: &text,
+                    timestamp: ts,
+                    frame: &fake,
+                    origin: origin.map(|(port, app)| (*port, app.as_str())),
+                    to_key: None,
+                },
+                Some(*sender),
+            )
             .await;
     }
 
@@ -2414,18 +2451,6 @@ impl Core {
                 Cow::Owned(converted) => converted,
             };
             let _ = tx.send(payload);
-        }
-    }
-
-    fn broadcast_to_others(&self, exclude: Option<&ClientId>, payload: &[u8]) {
-        let channels = self.client_channels.lock().unwrap();
-        for (id, ClientConn { tx, .. }) in channels.iter() {
-            if let Some(exclude_id) = exclude
-                && id == exclude_id
-            {
-                continue;
-            }
-            let _ = tx.send(message_frame_for(self.protocol_version(id), payload).into_owned());
         }
     }
 
@@ -2677,13 +2702,9 @@ impl Core {
         }
 
         // An incoming LoRa message delivered as the reply to a GET_MSG is
-        // a global event from the rest of the network's point of view:
-        // every connected client should see it. Fan out to the other
-        // clients (the originator just got it through send_to_client).
-        // CHANNEL_DATA_RECV (0x1B) is inbound group traffic too.
-        if cmd_code == 0x0A && matches!(code, 0x07 | 0x08 | 0x10 | 0x11 | 0x1B) {
-            self.broadcast_to_others(client_id.as_ref(), payload);
-        }
+        // a global event from the rest of the network's point of view: the
+        // other clients have it queued, and were told MESSAGES_WAITING, as
+        // it was stored (cache_response, follow_head).
 
         if is_terminator {
             let done = self.in_flight.take().expect("checked Some above");
@@ -2753,6 +2774,13 @@ impl Core {
     }
 
     async fn cache_response(&mut self, code: u8, payload: &[u8]) {
+        // The client whose GET_MSG this answers gets the message as the
+        // answer: the rest have it queued.
+        let asker = self
+            .in_flight
+            .as_ref()
+            .filter(|f| f.cmd_code() == 0x0A)
+            .and_then(|f| f.client_id);
         match code {
             0x03 if payload.len() >= CONTACT_FRAME_LEN => {
                 let pk = payload[1..33].to_vec();
@@ -2837,16 +2865,19 @@ impl Core {
                         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
                     if let Err(e) = self
-                        .store_message(NewMessage {
-                            msg_type: "contact",
-                            from_key: from_key.as_deref(),
-                            channel_idx: None,
-                            text: &text,
-                            timestamp: ts,
-                            frame: payload,
-                            origin: None,
-                            to_key: None,
-                        })
+                        .store_message(
+                            NewMessage {
+                                msg_type: "contact",
+                                from_key: from_key.as_deref(),
+                                channel_idx: None,
+                                text: &text,
+                                timestamp: ts,
+                                frame: payload,
+                                origin: None,
+                                to_key: None,
+                            },
+                            asker,
+                        )
                         .await
                     {
                         tracing::warn!(error = %e, "failed to cache message");
@@ -2875,16 +2906,19 @@ impl Core {
                         .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
                     if let Err(e) = self
-                        .store_message(NewMessage {
-                            msg_type: "channel",
-                            from_key: None,
-                            channel_idx,
-                            text: &text,
-                            timestamp: ts,
-                            frame: payload,
-                            origin: None,
-                            to_key: None,
-                        })
+                        .store_message(
+                            NewMessage {
+                                msg_type: "channel",
+                                from_key: None,
+                                channel_idx,
+                                text: &text,
+                                timestamp: ts,
+                                frame: payload,
+                                origin: None,
+                                to_key: None,
+                            },
+                            asker,
+                        )
                         .await
                     {
                         tracing::warn!(error = %e, "failed to cache channel message");
@@ -2902,16 +2936,19 @@ impl Core {
                     String::new()
                 };
                 if let Err(e) = self
-                    .store_message(NewMessage {
-                        msg_type: "contact",
-                        from_key: from_key.as_deref(),
-                        channel_idx: None,
-                        text: &text,
-                        timestamp: ts,
-                        frame: payload,
-                        origin: None,
-                        to_key: None,
-                    })
+                    .store_message(
+                        NewMessage {
+                            msg_type: "contact",
+                            from_key: from_key.as_deref(),
+                            channel_idx: None,
+                            text: &text,
+                            timestamp: ts,
+                            frame: payload,
+                            origin: None,
+                            to_key: None,
+                        },
+                        asker,
+                    )
                     .await
                 {
                     tracing::warn!(error = %e, "failed to cache V3 contact message");
@@ -2926,16 +2963,19 @@ impl Core {
                     String::new()
                 };
                 if let Err(e) = self
-                    .store_message(NewMessage {
-                        msg_type: "channel",
-                        from_key: None,
-                        channel_idx: Some(channel_idx),
-                        text: &text,
-                        timestamp: ts,
-                        frame: payload,
-                        origin: None,
-                        to_key: None,
-                    })
+                    .store_message(
+                        NewMessage {
+                            msg_type: "channel",
+                            from_key: None,
+                            channel_idx: Some(channel_idx),
+                            text: &text,
+                            timestamp: ts,
+                            frame: payload,
+                            origin: None,
+                            to_key: None,
+                        },
+                        asker,
+                    )
                     .await
                 {
                     tracing::warn!(error = %e, "failed to cache V3 channel message");
@@ -2947,16 +2987,19 @@ impl Core {
             // when it was popped still gets it.
             0x1B if payload.len() >= 9 => {
                 if let Err(e) = self
-                    .store_message(NewMessage {
-                        msg_type: "channel_data",
-                        from_key: None,
-                        channel_idx: Some(i64::from(payload[4])),
-                        text: "",
-                        timestamp: chrono::Utc::now().timestamp(),
-                        frame: payload,
-                        origin: None,
-                        to_key: None,
-                    })
+                    .store_message(
+                        NewMessage {
+                            msg_type: "channel_data",
+                            from_key: None,
+                            channel_idx: Some(i64::from(payload[4])),
+                            text: "",
+                            timestamp: chrono::Utc::now().timestamp(),
+                            frame: payload,
+                            origin: None,
+                            to_key: None,
+                        },
+                        asker,
+                    )
                     .await
                 {
                     tracing::warn!(error = %e, "failed to cache channel data");

@@ -183,6 +183,31 @@ class Client:
         payload = await asyncio.wait_for(self.r.readexactly(length), timeout)
         return payload
 
+    async def poll_message(self, match=lambda p: True, timeout=6.0):
+        """Wait for a message as an app does: on MESSAGES_WAITING (0x83) ask
+        with GET_MSG, and take the message that answers it. Returns the first
+        message frame `match` takes, and whether it came unasked, which a
+        real radio never does."""
+        asking = 0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            p = await self.recv(1)
+            if p is None:
+                break
+            if len(p) == 0:
+                continue
+            if p[0] == 0x83:
+                await self.send(b"\x0A")
+                asking += 1
+            elif p[0] == 0x0A:
+                asking = max(0, asking - 1)
+            elif p[0] in (0x07, 0x08, 0x10, 0x11, 0x1B):
+                unasked = asking == 0
+                asking = max(0, asking - 1)
+                if match(p):
+                    return p, unasked
+        return None, False
+
     async def appstart(self, name: str | None = None):
         # [0x01, app_ver, reserved(6), app_name]. The proxy identifies the
         # client by (port, app_name); a unique default name keeps tests
@@ -356,23 +381,15 @@ async def test_multi_client(proxy_port):
     # The radio's OK is consumed by send_chan_msg's drain loop.
     ok("c1 sent message (OK consumed by drain)")
 
-    # c2 should receive a synthesized CHANNEL_MSG_RECV (0x08) via broadcast
-    got_broadcast = False
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 5:
-        p = await c2.recv(2)
-        if p is None:
-            break
-        if len(p) == 0:
-            continue
-        if p[0] == 0x08 and b"Multi-client test" in p:
-            got_broadcast = True
-            break
-
-    if got_broadcast:
-        ok("c2 receives CHANNEL_MSG_RECV (0x08) via broadcast_to_others")
+    # c2 is told MESSAGES_WAITING and gets a synthesized CHANNEL_MSG_RECV
+    # (0x08) as the answer to its GET_MSG, as from a radio.
+    p, unasked = await c2.poll_message(lambda p: p[0] == 0x08 and b"Multi-client test" in p, 5)
+    if p is None:
+        fail("c2 did not receive the message")
+    elif unasked:
+        fail("c2 was written the message unasked")
     else:
-        fail("c2 did not receive broadcast message")
+        ok("c2 gets CHANNEL_MSG_RECV (0x08) through its own GET_MSG")
 
     await c1.close()
     await c2.close()
@@ -562,21 +579,14 @@ async def test_long_message(proxy_port):
 
     await c1.send_chan_msg(0, long_text)
 
-    t0 = time.monotonic()
-    received = False
-    while time.monotonic() - t0 < 6:
-        p = await c2.recv(2)
-        if p is None or len(p) == 0:
-            continue
-        if p[0] == 0x08 and b"Lorem" in p:
-            txt_rx = p[8:].decode("utf-8", errors="replace")
-            received = True
-            break
+    p, unasked = await c2.poll_message(lambda p: p[0] == 0x08 and b"Lorem" in p)
+    received = p is not None and not unasked
+    txt_rx = p[8:].decode("utf-8", errors="replace") if p else ""
 
     # The rest of the mesh gets "<node name>: <text>", cut at 160 bytes.
     expected = ("FakeRadio: " + long_text)[:160]
     if not received:
-        fail("c2 did not receive long message broadcast in 6s")
+        fail(f"c2 did not get the long message through its GET_MSG in 6s (unasked: {unasked})")
     elif txt_rx == expected:
         ok(f"c2 receives the channel echo as sent on air ({len(txt_rx)} chars)")
     else:
@@ -606,20 +616,13 @@ async def test_send_contact_msg(proxy_port):
         return
     ok("c1: SEND_MSG → MSG_SENT (0x06)")
 
-    t0 = time.monotonic()
-    got_broadcast = False
-    while time.monotonic() - t0 < 6:
-        p = await c2.recv(2)
-        if p is None or len(p) == 0:
-            continue
-        if p[0] == 0x07 and b"Hello contact" in p:
-            got_broadcast = True
-            break
-
-    if got_broadcast:
-        ok("c2 receives CONTACT_MSG_RECV (0x07) via broadcast_to_others with correct text")
+    p, unasked = await c2.poll_message(lambda p: p[0] == 0x07 and b"Hello contact" in p)
+    if p is None:
+        fail("c2 did not receive 0x07 with the expected text")
+    elif unasked:
+        fail("c2 was written the 0x07 unasked")
     else:
-        fail("c2 did not receive 0x07 broadcast with expected text")
+        ok("c2 gets CONTACT_MSG_RECV (0x07) through its own GET_MSG, with the text")
 
     await c1.close()
     await c2.close()
@@ -646,11 +649,9 @@ async def test_resend_echoed_once(proxy_port):
 
     echoes = 0
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 2:
-        p = await c2.recv(0.5)
-        if p is None:
-            break
-        if len(p) and p[0] == 0x08 and b"sent twice" in p:
+    while time.monotonic() - t0 < 3:
+        p, _ = await c2.poll_message(lambda p: p[0] == 0x08 and b"sent twice" in p, 1)
+        if p is not None:
             echoes += 1
     if echoes == 1:
         ok("resent SEND_CHAN_MSG reaches the other client once")
@@ -756,14 +757,10 @@ async def test_unconfirmed_message_resent(proxy_port):
 
     # a gets the echo but says nothing afterwards, like a phone that drops
     # off the WiFi: nothing proves it read the message.
+    # Its GET_MSG goes before the message, so it proves nothing either.
     await b.send_chan_msg(0, "did you read this")
-    got = False
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 5:
-        p = await a.recv(1)
-        if p and b"did you read this" in p:
-            got = True
-            break
+    p, _ = await a.poll_message(lambda p: b"did you read this" in p, 5)
+    got = p is not None
     await asyncio.sleep(0.5)  # connected but silent, then gone
     await b.close()
     await a.close()
@@ -1114,27 +1111,16 @@ async def test_get_msg_fans_out(proxy_port):
         return
     ok(f"c1 GET_MSG → 0x{msg_c1[0]:02x}")
 
-    # c2 should see the same message via fan-out broadcast (no GET_MSG of
-    # its own). Drain c2, past its 0x83, until a matching 0x07/0x08.
-    got_fanout = None
-    seen = []
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 10:
-        p = await c2.recv(1)
-        if p is None:
-            break
-        if len(p) == 0:
-            continue
-        seen.append(f"0x{p[0]:02x}")
-        if p[0] in (0x07, 0x08):
-            got_fanout = p
-            break
-    log.info("  c2 saw frames: %s", seen)
+    # c2 gets the same message, told MESSAGES_WAITING and asking with
+    # GET_MSG of its own, as from a radio: never written unasked.
+    got_fanout, unasked = await c2.poll_message(lambda p: p[0] in (0x07, 0x08), 10)
 
     if got_fanout is None:
-        fail("c2 did not receive the message via fan-out")
+        fail("c2 did not receive the message")
+    elif unasked:
+        fail("c2 was written the message unasked")
     elif got_fanout == msg_c1:
-        ok("c2 receives the same frame via fan-out broadcast")
+        ok("c2 gets the same frame through its own GET_MSG")
     else:
         fail(
             f"c2 received a frame but bytes differ:\n"
@@ -1187,15 +1173,7 @@ async def test_message_layout_per_version(proxy_port):
         return
     ok(f"v3 client gets 0x{v3[0]:02x}")
 
-    v1 = None
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 5:
-        p = await old.recv(1)
-        if p is None:
-            break
-        if len(p) and p[0] in (0x07, 0x08, 0x10, 0x11):
-            v1 = p
-            break
+    v1, _ = await old.poll_message(lambda p: p[0] in (0x07, 0x08, 0x10, 0x11), 5)
     if v1 == bytes([v3[0] - 0x09]) + v3[4:]:
         ok(f"v1 client gets the same message as 0x{v1[0]:02x}")
     else:
@@ -1229,6 +1207,49 @@ async def _get_contact_names(c):
         elif p[0] == 0x04:
             return names
     return None
+
+
+async def test_queued_get_msg_served(proxy_port):
+    log.info("--- Test 26: A GET_MSG queued behind another client's is served ---")
+    c1 = await connect_client(port=proxy_port)
+    c2 = await connect_client(port=proxy_port)
+    if not await c1.appstart() or not await c2.appstart():
+        fail("SELF_INFO failed for one or both clients")
+        await c1.close()
+        await c2.close()
+        return
+    await _drain_all(c1)
+    await _drain_all(c2)
+
+    # Both poll on the radio's MESSAGES_WAITING; the radio answers slowly,
+    # so c2's GET_MSG waits behind c1's, which brings the message. As in
+    # issue #4: c2 must get it as its answer, not NO_MORE_MSGS.
+    radio.command("radio stall=CMD_SYNC_NEXT_MESSAGE:300")
+    try:
+        if not await _injected(c1, "who polls first"):
+            fail("c1 did not receive MESSAGES_WAITING (0x83) in 5s")
+            return
+        await c1.send(b"\x0A")
+        await asyncio.sleep(0.1)  # c1's in flight; c2's waits behind it
+        await c2.send(b"\x0A")
+        answers = []
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3:
+            p = await c2.recv(0.5)
+            if p is None:
+                break
+            if len(p) and p[0] in (0x0A, 0x07, 0x08, 0x10, 0x11):
+                answers.append(p)
+        log.info("  c2 answers: %s", [a.hex()[:12] for a in answers])
+        texts = [b"who polls first" in a for a in answers]
+        if texts == [True]:
+            ok("c2's queued GET_MSG is answered with the message c1 brought")
+        else:
+            fail(f"c2 got {[a.hex() for a in answers]} for its one GET_MSG")
+    finally:
+        radio.command("radio stall=null")
+        await c1.close()
+        await c2.close()
 
 
 async def test_remove_contact(proxy_port):
@@ -1664,6 +1685,7 @@ async def main():
     await test_long_message(proxy_port)
     await test_send_contact_msg(proxy_port)
     await test_get_msg_fans_out(proxy_port)
+    await test_queued_get_msg_served(proxy_port)
     await test_remove_contact(proxy_port)
     await test_contacts_served_verbatim(proxy_port)
     await test_update_contact_refreshes_cache(proxy_port)

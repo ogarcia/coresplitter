@@ -77,14 +77,20 @@ which does the same for Meshtastic.
    absent node rather than serving a radio it doesn't have.
 4. Outgoing messages (SEND_MSG, SEND_CHAN_MSG): once the radio accepts
    the message (MSG_SENT for SEND_MSG, OK for SEND_CHAN_MSG), a
-   synthetic CONTACT_MSG_RECV / CHANNEL_MSG_RECV is echoed to the other
-   clients so they see the message as if it had arrived over LoRa. If
+   synthetic CONTACT_MSG_RECV / CHANNEL_MSG_RECV is queued for the
+   other clients, as in 5, so they see the message as if it had arrived
+   over LoRa. If
    the radio rejects it or is unreachable, the originator gets the
    ERROR and nothing is echoed or persisted.
 5. Incoming LoRa traffic: the radio pushes MESSAGES_WAITING (0x83) to
    every client; the first one to poll with GET_MSG retrieves the
-   frame and the proxy fans it out to the rest, so every client sees
-   inbound messages even though only one poll consumed it.
+   frame, and the proxy queues it for the rest, tells each
+   MESSAGES_WAITING and serves it to their own GET_MSG, so every client
+   sees inbound messages even though only one poll consumed it. A
+   message is never written to an app unasked: a radio never does, and
+   apps (the official one among them) drop one that comes on its own. A
+   GET_MSG that waited behind another client's is answered from its
+   queue first, so it never gets NO_MORE_MSGS with a message there.
 6. Push events from the radio (ADVERTISEMENT, NEW_ADVERT, LOG_DATA,
    ...) go to everybody. When a push or an accepted command changes a
    contact on the radio (ADVERTISEMENT, PATH_UPDATE, ADD_UPDATE_CONTACT,
@@ -483,19 +489,19 @@ FAKE_MESHCORE=/path/to/fake-meshcore python3 tools/test_proxy.py
 All tests run sequentially against one proxy and one fake radio, spawned
 for the run and cleaned up after it.
 
-### Current tests (25 cases, 50 assertions)
+### Current tests (26 cases, 51 assertions)
 
 | # | Test | Description |
 |---|------|-------------|
-| 1 | Multi-client concurrent | Two clients both receive SELF_INFO; one sends a message, the other receives the broadcast |
+| 1 | Multi-client concurrent | Two clients both receive SELF_INFO; one sends a message, the other is told MESSAGES_WAITING and gets it through its own GET_MSG, never unasked |
 | 2 | SET_CHANNEL + persistence | Creates a channel, verifies SQLite persistence after reconnection |
 | 3 | Injected channel msg via GET_MSG | The radio hears a channel message; the client gets its 0x83, polls with GET_MSG, gets CHANNEL_MSG_RECV (0x08) |
 | 4 | Injected contact msg via GET_MSG | Same as #3 for CONTACT_MSG_RECV (0x07) |
 | 5 | GET_MESSAGE polling | Client waits for 0x83, sends GET_MESSAGE, receives queued messages |
 | 6 | Multiple messages in order | FIFO polling: two messages the radio heard come out in the order heard |
-| 7 | Long message (>133 chars) | Two clients: one sends long text, the other receives the intact broadcast |
-| 8 | Contact send (0x02) | Two clients: one sends SEND_MSG, the other receives the raw payload broadcast |
-| 9 | GET_MSG reply fans out | Two clients; one polls via GET_MSG, the other sees the same frame via broadcast |
+| 7 | Long message (>133 chars) | Two clients: one sends long text, the other gets it intact through its GET_MSG |
+| 8 | Contact send (0x02) | Two clients: one sends SEND_MSG, the other gets the CONTACT_MSG_RECV through its GET_MSG |
+| 9 | GET_MSG reply reaches all | Two clients; one polls via GET_MSG, the other gets the same frame through its own GET_MSG, never unasked |
 | 10 | REMOVE_CONTACT purges cache | Removes a contact; the next cached GET_CONTACTS no longer lists it. One another app already removed from the radio (the radio answers ERROR) stays in the cache |
 | 11 | Cached GET_CONTACTS mirrors radio | Cached CONTACT frames keep flags, path and lastmod; the `since` filter, START count and END lastmod follow the firmware |
 | 12 | ADD_UPDATE_CONTACT refreshes cache | After the radio accepts a contact update, the cached list shows its new name, path and lastmod |
@@ -512,6 +518,7 @@ for the run and cleaned up after it.
 | 23 | Message layout per version | A v1 and a v3 client get the same message in their own layout (0x07/0x08 vs 0x10/0x11); their DEVICE_QUERY never reaches the radio |
 | 24 | Radio reboot | An app's CMD_REBOOT ("reboot" after the byte), then the panel's, reboot the fake radio: the app gets no answer, its connection closes, and the proxy comes back with the radio (the panel's only in panel builds; skipped with a fake that does not reboot) |
 | 25 | MQTT | With mosquitto on a free port: the status goes `online`, retained, on `meshcore/TST/<KEY>/status`, and again with the radio's stats; an advert the radio hears goes to `packets` with its raw bytes, hash, signal and score; an app setting the radio's name leaves it online; the radio rebooting goes `offline` and back `online` (mqtt builds only, and only where `mosquitto` is installed) |
+| 26 | Queued GET_MSG served | The radio slow on GET_MSG: a client's GET_MSG waiting behind another's, which brings the message, gets that message as its answer and no NO_MORE_MSGS (issue #4) |
 
 ### Fake radio
 
