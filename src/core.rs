@@ -1854,9 +1854,17 @@ impl Core {
             //                the same fields as the CMD_SET_* handlers. Cleared
             //                on any CLI command: a `get` costs one re-read, a
             //                `set` left cached would be served stale forever.
+            //
+            // Read again at once, as the panel's console does: the panel and
+            // the MQTT uplink go by what the radio says of itself, and would
+            // be left without it until an app asked. A CLI line is re-read
+            // where it is answered.
             0x08 | 0x0B | 0x0C | 0x0E | 0x15 | 0x25 | 0x26 | 0x33 | 0x3D | 0x42 => {
                 self.self_info_raw = None;
                 self.device_info_raw = None;
+                if cmd_code != 0x42 {
+                    self.reread_self();
+                }
             }
             _ => {}
         }

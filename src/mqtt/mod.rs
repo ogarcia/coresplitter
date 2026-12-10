@@ -229,6 +229,19 @@ fn observer_of(view: &RadioView) -> Option<Observer> {
     Observer::of(view)
 }
 
+/// Whether the radio is still the observer's: there, and not saying it is
+/// another. What it says of itself is read again after an app changes it,
+/// and is missing meanwhile, which is no reason to leave.
+fn still_there(view: Option<&RadioView>, key: &str) -> bool {
+    view.is_some_and(|view| {
+        matches!(view.state, RadioState::Up | RadioState::Syncing)
+            && view
+                .self_info
+                .as_ref()
+                .is_none_or(|me| me.public_key.eq_ignore_ascii_case(key))
+    })
+}
+
 /// Why a connection ended.
 enum End {
     /// The splitter is stopping.
@@ -490,7 +503,7 @@ async fn serve(
                 let Some(view) = radio(&shared.queries).await else {
                     return leave(client, End::Shutdown).await;
                 };
-                if observer_of(&view).as_ref().is_none_or(|o| o.key != observer.key) {
+                if !still_there(Some(&view), &observer.key) {
                     return leave(client, End::Radio).await;
                 }
                 stats_said = view.stats.core.is_some();
@@ -502,11 +515,7 @@ async fn serve(
                 match event {
                     Ok(Event::Radio) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let view = radio(&shared.queries).await;
-                        let gone = view
-                            .as_ref()
-                            .and_then(observer_of)
-                            .is_none_or(|o| o.key != observer.key);
-                        if gone {
+                        if !still_there(view.as_ref(), &observer.key) {
                             return leave(client, End::Radio).await;
                         }
                         if let Some(view) = view.filter(|v| !stats_said && v.stats.core.is_some()) {

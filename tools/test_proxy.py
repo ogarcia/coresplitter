@@ -987,6 +987,33 @@ async def test_mqtt(proxy_port):
     else:
         fail(f"the packet published is not an observer's: {packet}")
 
+    # An app changes what the radio says of itself (its name, to the same):
+    # the proxy reads it again, and the radio is still there for MQTT.
+    mark = len(mqtt_heard())
+    client = await connect_client(port=proxy_port)
+    try:
+        await client.send(b"\x08" + online["origin"].encode())
+        answered = False
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 5:
+            p = await client.recv(1)
+            if p is None:
+                break
+            if len(p) and p[0] in (0x00, 0x01):
+                answered = p[0] == 0x00
+                break
+    finally:
+        await client.close()
+    if not answered:
+        fail("the radio did not take its own name back")
+    else:
+        # The next status, at most 30 s away, finds the radio as it was.
+        said = await mqtt_wait(lambda t, p: status(t, p), after=mark, timeout=40)
+        if said and said[2].get("status") == "online":
+            ok("an app setting the radio's name leaves it online for MQTT")
+        else:
+            fail(f"an app setting the radio's name took it offline for MQTT: {said}")
+
     # The radio goes and comes back: offline, then online, retained.
     mark = len(mqtt_heard())
     radio.command("reboot 3")
@@ -1590,7 +1617,11 @@ async def main():
         await wait_for_port(MQTT_PORT)
         mqtt_procs.append(subprocess.Popen([mosquitto_sub, "-p", str(MQTT_PORT), "-t", "#", "-v"],
                                            stdout=open(MQTT_HEARD, "w"), stderr=subprocess.DEVNULL))
-        mqtt_args = ["--mqtt-broker", f"mqtt://127.0.0.1:{MQTT_PORT}", "--mqtt-iata", "tst"]
+        mqtt_args = [
+            "--mqtt-broker", f"mqtt://127.0.0.1:{MQTT_PORT}", "--mqtt-iata", "tst",
+            # The least: Test 25 waits for one.
+            "--mqtt-status-interval", "30",
+        ]
     proxy_proc = await asyncio.create_subprocess_exec(
         proxy_bin,
         "--tcp-backend-host", "127.0.0.1",
