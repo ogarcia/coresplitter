@@ -356,6 +356,12 @@ function settle() {
 const growing = new ResizeObserver(() => placeFoot(false));
 for (const section of document.querySelectorAll("main > section")) growing.observe(section);
 
+// A box with a scroll of its own draws a line on top once scrolled, where
+// what went under it is cut.
+for (const box of document.querySelectorAll(".links-box")) {
+  box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
+}
+
 // On a phone the tabs go away while reading down, and come back going up.
 // While they or the foot slide, the page moves under the reader: what the
 // scroll does then is the layout's, not theirs.

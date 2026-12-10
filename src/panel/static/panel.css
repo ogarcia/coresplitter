@@ -685,12 +685,14 @@ main h2 .note { text-transform: none; letter-spacing: 0; color: var(--faint); }
   main > section#splitter:not([hidden]) { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; padding-top: 0; padding-bottom: 0; }
   #splitter .split { flex: 1; min-height: 0; flex-wrap: nowrap; }
   #splitter .split > .side { overflow: auto; overscroll-behavior: contain; padding-top: 14px; }
-  /* The database keeps its place on top; the apps fill what it leaves,
-     with a scroll of their own against the line between the sides. When
-     the side is short, a few apps still show and the side scrolls. */
+  /* The database keeps its place on top; the brokers and the apps fill
+     what it leaves, with a scroll of their own against the line between
+     the sides. When the side is short, some still show and the side
+     scrolls. */
   #splitter .split > .side { display: flex; flex-direction: column; padding-right: 0; padding-bottom: 0; }
   #splitter .split > .side > * { flex: none; margin-right: 24px; }
-  #splitter .split > .side > .apps-box { flex: 1 1 0; min-height: 150px; overflow: auto; overscroll-behavior: contain; margin-right: 0; padding-right: 24px; padding-bottom: 20px; }
+  #splitter .split > .side > .links-box { flex: 1 1 0; min-height: 150px; overflow: auto; overscroll-behavior: contain; margin: 0 0 0 -24px; padding: 0 24px 20px; border-top: 1px solid transparent; transition: border-color 0.15s; }
+  #splitter .split > .side > .links-box.scrolled { border-top-color: var(--line2); }
   #splitter .split > .log-side { display: flex; flex-direction: column; min-height: 0; padding-bottom: 0; padding-right: 0; }
   #splitter .log-side > .config-head { margin-right: 24px; }
   #splitter .log-side > .body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px 24px 20px 0; }
