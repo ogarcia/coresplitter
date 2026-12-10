@@ -62,6 +62,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(history_csv))
         .routes(routes!(health))
         .routes(routes!(activity))
+        .routes(routes!(mqtt))
 }
 
 /// Why a request failed.
@@ -1360,6 +1361,78 @@ async fn activity(
     let warnings = matches!(q.level.as_deref(), Some("warn" | "error"));
     let limit = q.limit.unwrap_or(200).clamp(1, activity::KEPT);
     Json(state.activity.entries(q.after, q.before, warnings, limit))
+}
+
+/// A broker the radio publishes to, as its task says it is.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct MqttBroker {
+    /// Its URL, without user or password.
+    name: String,
+    /// `<prefix>/<IATA>/<KEY>`, once the radio has said its key.
+    topic: Option<String>,
+    /// `radio`: waiting for the radio; `connecting`; `connected`;
+    /// `waiting`: lost or refused, to be tried again.
+    link: String,
+    /// The MQTT spoken, while connected.
+    version: Option<String>,
+    /// Unix time it connected at, while connected.
+    since: Option<i64>,
+    /// Packets published to it since the start, and when the last went.
+    packets: u64,
+    last_packet: Option<i64>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct Mqtt {
+    /// Whether this build publishes to MQTT at all (`--features mqtt`).
+    built: bool,
+    /// The brokers given with `--mqtt-broker`; none if none were.
+    brokers: Vec<MqttBroker>,
+}
+
+#[cfg(feature = "mqtt")]
+fn mqtt_brokers(source: &super::MqttSource) -> Vec<MqttBroker> {
+    use crate::mqtt::Link;
+    let Some(brokers) = source else {
+        return Vec::new();
+    };
+    brokers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| MqttBroker {
+            name: b.name.clone(),
+            topic: b.topic.clone(),
+            link: match b.link {
+                Link::Radio => "radio",
+                Link::Connecting => "connecting",
+                Link::Connected => "connected",
+                Link::Waiting => "waiting",
+            }
+            .to_owned(),
+            version: b.version.clone(),
+            since: b.since,
+            packets: b.packets,
+            last_packet: b.last_packet,
+            last_error: b.last_error.clone(),
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "mqtt"))]
+fn mqtt_brokers((): &super::MqttSource) -> Vec<MqttBroker> {
+    Vec::new()
+}
+
+/// The MQTT brokers the radio publishes what it hears to, as a MeshCore
+/// observer, and how each is doing.
+#[utoipa::path(get, path = "/mqtt", tag = "mqtt", responses((status = 200, body = Mqtt)))]
+async fn mqtt(State(state): State<AppState>) -> Json<Mqtt> {
+    Json(Mqtt {
+        built: cfg!(feature = "mqtt"),
+        brokers: mqtt_brokers(&state.mqtt),
+    })
 }
 
 #[cfg(test)]

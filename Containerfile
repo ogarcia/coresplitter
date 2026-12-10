@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1.7
 #
-# Two flavours, one per final stage: `full` (the default, with the web
-# panel) and `slim` (the proxy alone, a smaller binary).
+# Three flavours, one per final stage: `full` (the default, with the web
+# panel and MQTT), `mqtt` (the proxy and MQTT, no panel) and `slim` (the
+# proxy alone, the smallest binary).
 #
 # Local build (compiles from source):
 #   podman build -t coresplitter:dev .
+#   podman build --target mqtt -t coresplitter:dev-mqtt .
 #   podman build --target slim -t coresplitter:dev-slim .
 #
 # CI build (binaries pre-compiled into artifacts/<flavour>/<arch>/, arch =
@@ -31,7 +33,7 @@ ARG RUST_VERSION=1
 FROM docker.io/rust:${RUST_VERSION}-alpine AS source
 
 # musl-dev pulls in the C toolchain bits libsqlite3-sys needs to bundle
-# SQLite; the rest of the stack is pure Rust.
+# SQLite, and ring, MQTT's TLS, its own; the rest of the stack is pure Rust.
 # NOTE: add `dbus-dev` here if building with --features ble.
 RUN apk add --no-cache musl-dev
 
@@ -49,7 +51,14 @@ COPY src ./src
 FROM source AS builder-full
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo build --release --locked --features panel && \
+    cargo build --release --locked --features panel,mqtt && \
+    cp target/release/coresplitter /usr/bin/coresplitter && \
+    strip /usr/bin/coresplitter
+
+FROM source AS builder-mqtt
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked --features mqtt && \
     cp target/release/coresplitter /usr/bin/coresplitter && \
     strip /usr/bin/coresplitter
 
@@ -69,6 +78,10 @@ FROM scratch AS prebuilt-full
 ARG TARGETARCH
 COPY --chmod=0755 artifacts/full/${TARGETARCH}/coresplitter /usr/bin/coresplitter
 
+FROM scratch AS prebuilt-mqtt
+ARG TARGETARCH
+COPY --chmod=0755 artifacts/mqtt/${TARGETARCH}/coresplitter /usr/bin/coresplitter
+
 FROM scratch AS prebuilt-slim
 ARG TARGETARCH
 COPY --chmod=0755 artifacts/slim/${TARGETARCH}/coresplitter /usr/bin/coresplitter
@@ -76,6 +89,7 @@ COPY --chmod=0755 artifacts/slim/${TARGETARCH}/coresplitter /usr/bin/coresplitte
 # ── Stage 1c: indirection — 'builder' or 'prebuilt' via build arg ───────────
 
 FROM ${BUILDER}-full AS bins-full
+FROM ${BUILDER}-mqtt AS bins-mqtt
 FROM ${BUILDER}-slim AS bins-slim
 
 # ── Stage 2: runtime ────────────────────────────────────────────────────────
@@ -96,10 +110,13 @@ ENV CORESPLITTER_DATA_DIR=/var/lib/coresplitter
 
 ENTRYPOINT ["/usr/bin/coresplitter"]
 
-# ── Stage 3: the two flavours ───────────────────────────────────────────────
+# ── Stage 3: the three flavours ─────────────────────────────────────────────
 
 FROM runtime AS slim
 COPY --from=bins-slim /usr/bin/coresplitter /usr/bin/coresplitter
+
+FROM runtime AS mqtt
+COPY --from=bins-mqtt /usr/bin/coresplitter /usr/bin/coresplitter
 
 # Last, so a build with no --target is this one. The panel listens on every
 # address of the container: it is only reached where its port is published

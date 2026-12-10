@@ -171,6 +171,46 @@ pub struct Cli {
     #[cfg(feature = "panel")]
     #[arg(long, env = "CORESPLITTER_NO_PANEL")]
     pub no_panel: bool,
+
+    /// MQTT brokers to publish what the radio hears to, comma separated,
+    /// as a MeshCore observer: mqtt://, mqtts://, ws:// or wss:// URLs
+    /// (user:password@host:port/path?options), or letsmesh-eu and
+    /// letsmesh-us, which take the same options (letsmesh-eu?iata=VGO).
+    /// See the MQTT section of the README
+    #[cfg(feature = "mqtt")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        env = "CORESPLITTER_MQTT_BROKER",
+        hide_env_values = true
+    )]
+    pub mqtt_broker: Vec<String>,
+
+    /// The region the radio is in, for the topics: the IATA code of its
+    /// nearest airport, as GAL or MAD, or whatever the broker asks for
+    #[cfg(feature = "mqtt")]
+    #[arg(long, env = "CORESPLITTER_MQTT_IATA")]
+    pub mqtt_iata: Option<String>,
+
+    /// The owner's public key, in the brokers' tokens
+    #[cfg(feature = "mqtt")]
+    #[arg(long, env = "CORESPLITTER_MQTT_OWNER")]
+    pub mqtt_owner: Option<String>,
+
+    /// The owner's email, in the brokers' tokens
+    #[cfg(feature = "mqtt")]
+    #[arg(long, env = "CORESPLITTER_MQTT_EMAIL")]
+    pub mqtt_email: Option<String>,
+
+    /// Publish the radio's position in its status, if it has one
+    #[cfg(feature = "mqtt")]
+    #[arg(long, env = "CORESPLITTER_MQTT_POSITION")]
+    pub mqtt_position: bool,
+
+    /// Seconds between the radio's statuses
+    #[cfg(feature = "mqtt")]
+    #[arg(long, default_value_t = 300, env = "CORESPLITTER_MQTT_STATUS_INTERVAL")]
+    pub mqtt_status_interval: u64,
 }
 
 impl Cli {
@@ -181,6 +221,19 @@ impl Cli {
             listen: self.panel_listen,
             token: self.panel_token.clone(),
         })
+    }
+
+    /// What to publish to MQTT, and where; nothing without brokers.
+    #[cfg(feature = "mqtt")]
+    pub fn mqtt_config(&self) -> anyhow::Result<Option<crate::mqtt::MqttConfig>> {
+        crate::mqtt::MqttConfig::new(
+            &self.mqtt_broker,
+            self.mqtt_iata.as_deref(),
+            self.mqtt_owner.clone(),
+            self.mqtt_email.clone(),
+            self.mqtt_position,
+            self.mqtt_status_interval,
+        )
     }
 
     pub fn into_config(self) -> CoreConfig {
@@ -200,7 +253,13 @@ impl Cli {
             _ => LogLevel::Summary,
         };
 
+        #[cfg(feature = "mqtt")]
+        let mqtt = !self.mqtt_broker.is_empty();
+        #[cfg(not(feature = "mqtt"))]
+        let mqtt = false;
+
         CoreConfig {
+            poll_health: cfg!(feature = "panel") || mqtt,
             backend_type,
             serial_port: self.serial,
             serial_baud: self.baud,

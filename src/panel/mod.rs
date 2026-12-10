@@ -67,6 +67,7 @@ const JS: &str = include_str!("static/panel.js");
         (name = "database", description = "The splitter's own database"),
         (name = "traffic", description = "What went through, kept in memory; its hourly figures, in the database too"),
         (name = "activity", description = "What the splitter did, kept in memory"),
+        (name = "mqtt", description = "The MQTT brokers the radio publishes what it hears to"),
     ),
     components(schemas(api::ApiError)),
 )]
@@ -102,7 +103,16 @@ pub struct AppState {
     ports: Arc<[u16]>,
     /// What the splitter logged.
     activity: &'static crate::activity::Activity,
+    /// The MQTT brokers, as their tasks say they are.
+    mqtt: MqttSource,
 }
+
+/// Where the panel reads the MQTT brokers from: their tasks, when this
+/// build has them and brokers were given.
+#[cfg(feature = "mqtt")]
+pub type MqttSource = Option<crate::mqtt::Brokers>;
+#[cfg(not(feature = "mqtt"))]
+pub type MqttSource = ();
 
 impl FromRef<AppState> for Auth {
     fn from_ref(state: &AppState) -> Self {
@@ -118,6 +128,7 @@ pub async fn start(
     events: broadcast::Sender<Event>,
     state: Arc<NodeState>,
     ports: Vec<u16>,
+    mqtt: MqttSource,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = TcpListener::bind(config.listen)
@@ -139,6 +150,7 @@ pub async fn start(
         state,
         ports: ports.into(),
         activity: crate::activity::Activity::global(),
+        mqtt,
     });
     tokio::spawn(async move {
         let served = axum::serve(listener, app)
@@ -312,6 +324,7 @@ mod tests {
                             self_info: crate::protocol::info::SelfInfo::parse(&self_info()),
                             device_info: None,
                             battery: None,
+                            stats: crate::core::KeptStats::default(),
                             in_flight: Some("GET_CONTACTS".into()),
                             waiting: 1,
                         });
@@ -376,6 +389,9 @@ mod tests {
                         });
                         let _ = reply.send(Ok(rx));
                     }
+                    Query::Sign(_, reply) => {
+                        let _ = reply.send(Err(crate::core::SignError::RadioDown));
+                    }
                 }
             }
         });
@@ -394,6 +410,7 @@ mod tests {
             state: state().await,
             ports: vec![5000, 5001].into(),
             activity: crate::activity::Activity::global(),
+            mqtt: Default::default(),
         })
     }
 
@@ -524,6 +541,7 @@ mod tests {
             state: state().await,
             ports: vec![5000].into(),
             activity: crate::activity::Activity::global(),
+            mqtt: Default::default(),
         });
         let response = app.oneshot(get("/api/v1/events")).await.unwrap();
         assert_eq!(
@@ -553,6 +571,7 @@ mod tests {
             state: state().await,
             ports: vec![5000].into(),
             activity: crate::activity::Activity::global(),
+            mqtt: Default::default(),
         });
         let (status, _, body) = ask(app, get("/api/v1/radio")).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -588,6 +607,7 @@ mod tests {
             state: state().await,
             ports: vec![5000].into(),
             activity,
+            mqtt: Default::default(),
         });
         let (_, _, body) = ask(app.clone(), get("/api/v1/activity")).await;
         let all = json(&body);

@@ -38,7 +38,13 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (panel)
         run: cargo clippy --all-targets --features panel -- -D warnings
+      - name: Clippy (mqtt)
+        run: cargo clippy --all-targets --features mqtt -- -D warnings
+      - name: Clippy (panel, mqtt)
+        run: cargo clippy --all-targets --features panel,mqtt -- -D warnings
       - name: Test
         run: cargo test --no-fail-fast
       - name: Test (panel)
         run: cargo test --no-fail-fast --features panel
+      - name: Test (panel, mqtt)
+        run: cargo test --no-fail-fast --features panel,mqtt

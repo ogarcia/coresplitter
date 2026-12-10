@@ -5,6 +5,8 @@ mod cli;
 mod core;
 mod frontend;
 mod logging;
+#[cfg(feature = "mqtt")]
+mod mqtt;
 mod node;
 #[cfg(feature = "panel")]
 mod panel;
@@ -50,10 +52,23 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(feature = "panel")]
     let panel = cli.panel_config();
+    #[cfg(feature = "mqtt")]
+    let mqtt = cli.mqtt_config()?;
     let config = cli.into_config();
     #[cfg(feature = "panel")]
     let ports = config.tcp_frontend_ports.clone();
     let mut core = core::Core::new(config, shutdown_rx.clone()).await?;
+
+    #[cfg(feature = "mqtt")]
+    let uplink = mqtt.map(|mqtt| {
+        mqtt::start(
+            mqtt,
+            core.queries(),
+            &core.pushes(),
+            &core.events(),
+            shutdown_rx.clone(),
+        )
+    });
 
     #[cfg(feature = "panel")]
     if let Some(panel) = panel {
@@ -63,6 +78,10 @@ async fn main() -> anyhow::Result<()> {
             core.events(),
             core.state(),
             ports,
+            #[cfg(feature = "mqtt")]
+            uplink.as_ref().map(|u| u.brokers.clone()),
+            #[cfg(not(feature = "mqtt"))]
+            (),
             shutdown_rx,
         )
         .await?;
@@ -70,5 +89,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(feature = "panel"))]
     drop(shutdown_rx);
 
-    core.run().await
+    let ran = core.run().await;
+    #[cfg(feature = "mqtt")]
+    if let Some(uplink) = uplink {
+        uplink.stopped().await;
+    }
+    ran
 }

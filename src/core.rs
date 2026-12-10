@@ -14,7 +14,7 @@ use crate::node::state::{Backlog, CachedChannel, CachedContact, NewMessage, Node
 use crate::protocol::decode::{
     DecodedValue, decode_command_payload, decode_response_payload, format_decoded,
 };
-use crate::protocol::info::{Battery, DeviceInfo, SelfInfo};
+use crate::protocol::info::{Battery, DeviceInfo, SelfInfo, Stats};
 use crate::traffic::{Delivery, Origin, Outcome, Traffic};
 
 /// How long the radio may stay silent on an in-flight request. Measured
@@ -46,7 +46,8 @@ const TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the database is purged according to the retention settings.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// How often the splitter asks the radio its battery and stats, for the
-/// panel's health view. Only with the panel: without it nobody would look.
+/// panel's health view and the MQTT status. Only with either: without
+/// them nobody would look.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(120);
 /// How often the panel's hourly figures are written, so a restart loses
 /// only the last ones; the core writes them once more as it stops.
@@ -64,6 +65,8 @@ const PENDING_ACK_TTL: Duration = Duration::from_secs(300);
 const RADIO_PROTOCOL_VERSION: u8 = 3;
 /// Longest text the firmware puts in a message (MAX_TEXT_LEN).
 const MAX_TEXT_LEN: usize = 160;
+/// Bytes of each SIGN_DATA: well inside a frame, as the apps send them.
+const SIGN_CHUNK: usize = 120;
 
 /// The firmware reserves every code with the high bit set (PUSH_CODE_*,
 /// 0x80..) for spontaneous push events: ADVERT, MSG_WAITING, LOGIN_*,
@@ -318,6 +321,33 @@ pub enum Query {
         String,
         oneshot::Sender<Result<oneshot::Receiver<CliAnswer>, CommandError>>,
     ),
+    /// Have the radio sign these bytes with its key, which never leaves
+    /// it: SIGN_START, SIGN_DATA and SIGN_FINISH, one after the other with
+    /// nothing in between. Answered with the signature, once it is made.
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    Sign(Vec<u8>, oneshot::Sender<Result<[u8; 64], SignError>>),
+}
+
+/// Why the radio made no signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+pub enum SignError {
+    #[error("the radio is not connected")]
+    RadioDown,
+    #[error("the radio refused to sign (error {0})")]
+    Refused(u8),
+    #[error("the radio did not answer")]
+    Silent,
+    #[error("the link to the radio went")]
+    Lost,
+}
+
+/// Bytes the radio is to sign, and who waits for the signature.
+struct SignJob {
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<[u8; 64], SignError>>,
+    /// Its SIGN_START went to the queue: the radio's buffer is its.
+    started: bool,
 }
 
 /// What the radio's console made of a line.
@@ -417,10 +447,32 @@ pub struct RadioView {
     pub device_info: Option<DeviceInfo>,
     /// Its battery as last read, and when (unix time).
     pub battery: Option<(i64, Battery)>,
+    /// Its stats as last read: core, radio and packets.
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub stats: KeptStats,
     /// The command the radio is answering now, as the protocol names it.
     pub in_flight: Option<String>,
     /// Commands waiting their turn: the apps' and the splitter's own.
     pub waiting: usize,
+}
+
+/// The radio's stats as last read, each part on its own.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(any(feature = "panel", feature = "mqtt")), allow(dead_code))]
+pub struct KeptStats {
+    pub core: Option<Stats>,
+    pub radio: Option<Stats>,
+    pub packets: Option<Stats>,
+}
+
+impl KeptStats {
+    fn keep(&mut self, stats: Stats) {
+        match stats {
+            Stats::Core { .. } => self.core = Some(stats),
+            Stats::Radio { .. } => self.radio = Some(stats),
+            Stats::Packets { .. } => self.packets = Some(stats),
+        }
+    }
 }
 
 /// A live client connection.
@@ -527,6 +579,9 @@ pub struct CoreConfig {
     pub drain_offline: bool,
     pub retention: Retention,
     pub new_client_backlog: Backlog,
+    /// Ask the radio its battery and stats now and then: for the panel,
+    /// or for the MQTT status.
+    pub poll_health: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +655,10 @@ pub struct Core {
     rx_seq: Option<u64>,
     /// The radio refused GET_STATS this session (an older firmware).
     no_stats: bool,
+    /// Its stats as last read.
+    stats: KeptStats,
+    /// Signatures asked for, the first being made.
+    signing: VecDeque<SignJob>,
 }
 
 impl Core {
@@ -666,6 +725,8 @@ impl Core {
             traffic,
             rx_seq: None,
             no_stats: false,
+            stats: KeptStats::default(),
+            signing: VecDeque::new(),
         })
     }
 
@@ -673,6 +734,13 @@ impl Core {
     #[cfg_attr(not(feature = "panel"), allow(dead_code))]
     pub fn queries(&self) -> mpsc::UnboundedSender<Query> {
         self.query_tx.clone()
+    }
+
+    /// Where the core sends what the radio says to every app: its pushes,
+    /// LOG_RX_DATA among them.
+    #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
+    pub fn pushes(&self) -> broadcast::Sender<Vec<u8>> {
+        self.broadcast_tx.clone()
     }
 
     /// Where the core says what changed.
@@ -760,6 +828,102 @@ impl Core {
             Query::Cli(line, reply) => {
                 let _ = reply.send(self.cli(line));
             }
+            Query::Sign(data, reply) => self.sign(data, reply),
+        }
+    }
+
+    /// Queue bytes for the radio to sign, after those already queued.
+    fn sign(&mut self, data: Vec<u8>, reply: oneshot::Sender<Result<[u8; 64], SignError>>) {
+        if !matches!(self.radio_state, RadioState::Up | RadioState::Syncing) {
+            let _ = reply.send(Err(SignError::RadioDown));
+            return;
+        }
+        self.signing.push_back(SignJob {
+            data,
+            reply,
+            started: false,
+        });
+        self.start_signing();
+    }
+
+    /// Start the next signature, unless one is being made.
+    fn start_signing(&mut self) {
+        let Some(job) = self.signing.front_mut() else {
+            return;
+        };
+        if job.started {
+            return;
+        }
+        job.started = true;
+        tracing::debug!(bytes = job.data.len(), "asking the radio to sign");
+        self.pending_queue.push_back(Queued::internal(vec![0x21]));
+        if self.in_flight.is_none() {
+            let _ = self.advance_queue_sync();
+        }
+    }
+
+    /// A command of a signature of the splitter's was answered. SIGN_START
+    /// taken: its data and SIGN_FINISH go first in the queue, so that no
+    /// app's command gets between them and the radio's one buffer.
+    fn on_sign_answered(&mut self, done: &InFlight, code: u8, payload: &[u8]) {
+        let cmd = done.cmd_code();
+        if done.client_id.is_some() || !matches!(cmd, 0x21..=0x23) {
+            return;
+        }
+        if code == 0x01 {
+            self.sign_failed(SignError::Refused(payload.get(1).copied().unwrap_or(0)));
+            return;
+        }
+        match cmd {
+            0x21 => {
+                let Some(job) = self.signing.front() else {
+                    return;
+                };
+                let mut steps: Vec<Queued> = job
+                    .data
+                    .chunks(SIGN_CHUNK)
+                    .map(|chunk| {
+                        let mut payload = vec![0x22];
+                        payload.extend_from_slice(chunk);
+                        Queued::internal(payload)
+                    })
+                    .collect();
+                steps.push(Queued::internal(vec![0x23]));
+                for step in steps.into_iter().rev() {
+                    self.pending_queue.push_front(step);
+                }
+            }
+            0x23 => {
+                let signature = payload
+                    .get(1..65)
+                    .and_then(|s| <[u8; 64]>::try_from(s).ok());
+                let Some(job) = self.signing.pop_front() else {
+                    return;
+                };
+                let _ = job.reply.send(signature.ok_or(SignError::Refused(0)));
+                self.start_signing();
+            }
+            _ => {}
+        }
+    }
+
+    /// The signature being made failed: whoever waits is told, what is
+    /// left of it leaves the queue, and the next one starts.
+    fn sign_failed(&mut self, error: SignError) {
+        if !self.signing.front().is_some_and(|job| job.started) {
+            return;
+        }
+        let job = self.signing.pop_front().expect("checked above");
+        tracing::debug!(error = %error, "the radio made no signature");
+        let _ = job.reply.send(Err(error));
+        self.pending_queue
+            .retain(|q| !(q.client_id.is_none() && matches!(q.payload.first(), Some(0x22 | 0x23))));
+        if self.radio_send_tx.is_some() {
+            self.start_signing();
+        } else {
+            for job in self.signing.drain(..) {
+                let _ = job.reply.send(Err(SignError::Lost));
+            }
         }
     }
 
@@ -788,6 +952,15 @@ impl Core {
     /// Answer whoever waits for the oldest console line of the panel's,
     /// if what ended was one.
     fn cli_answered(&mut self, client_id: Option<ClientId>, cmd_code: u8, answer: CliAnswer) {
+        // A signature's command that ends so ends the signature.
+        if client_id.is_none() && matches!(cmd_code, 0x21..=0x23) {
+            match answer {
+                CliAnswer::Silent => self.sign_failed(SignError::Silent),
+                CliAnswer::Lost => self.sign_failed(SignError::Lost),
+                CliAnswer::Reply(_) | CliAnswer::Refused(_) => {}
+            }
+            return;
+        }
         if client_id.is_none()
             && cmd_code == 0x42
             && let Some(waiting) = self.cli_waiting.pop_front()
@@ -902,9 +1075,9 @@ impl Core {
         self.traffic.delivered(self.rx_seq, || delivery);
     }
 
-    /// Ask the radio its battery and stats, for the panel's health view;
-    /// the answers make a sample (see `on_health_answered`).
-    #[cfg(feature = "panel")]
+    /// Ask the radio its battery and stats, for the panel's health view
+    /// and the MQTT status; the answers make a sample (see
+    /// `on_health_answered`).
     async fn poll_health(&mut self) {
         let polling = |payload: &[u8]| matches!(payload.first(), Some(0x14 | 0x38));
         let pending = self
@@ -969,6 +1142,7 @@ impl Core {
             self_info: self.self_info_raw.as_deref().and_then(SelfInfo::parse),
             device_info: self.device_info_raw.as_deref().and_then(DeviceInfo::parse),
             battery: self.battery,
+            stats: self.stats.clone(),
             in_flight: self.in_flight.as_ref().map(|f| name(f.cmd_code())),
             waiting: self.pending_queue.len(),
         }
@@ -1107,8 +1281,7 @@ impl Core {
                 _ = drain_tick.tick(), if self.config.drain_offline => {
                     self.drain_if_unattended().await;
                 }
-                _ = health_tick.tick(), if cfg!(feature = "panel") => {
-                    #[cfg(feature = "panel")]
+                _ = health_tick.tick(), if self.config.poll_health => {
                     self.poll_health().await;
                 }
             }
@@ -2542,6 +2715,7 @@ impl Core {
                 self.reread_self();
             }
             self.on_health_answered(&done, code);
+            self.on_sign_answered(&done, code, payload);
             if code != 0x01 {
                 self.on_command_accepted(&done).await;
             } else {
@@ -2626,8 +2800,10 @@ impl Core {
                 }
             }
             0x18 => {
-                if let Some(stats) = crate::protocol::info::Stats::parse(payload) {
+                if let Some(stats) = Stats::parse(payload) {
+                    self.stats.keep(stats);
                     self.traffic.radio_stats(stats);
+                    self.emit(Event::Radio);
                 }
             }
             0x07 => {

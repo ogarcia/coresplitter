@@ -101,6 +101,9 @@ mod stub {
         pub fn settle(&mut self, _: Option<u64>, _: Outcome) {}
 
         #[inline]
+        pub fn begin_sample(&mut self) {}
+
+        #[inline]
         pub fn battery(&mut self, _: Battery) {}
 
         #[inline]

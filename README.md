@@ -31,6 +31,11 @@ are cached in SQLite so cold reads don't hit the radio. Every client
 sees the same state as the physical radio — the proxy acts as a **faithful
 mirror**.
 
+It can also be a MeshCore observer: what the radio hears, published to
+MQTT brokers as the observers publish it, for
+[Meshview Core](https://github.com/meshview/core), LetsMesh's analyzer and
+the like (see [MQTT](#mqtt)).
+
 Sibling of [Tastic Splitter](https://github.com/ogarcia/tasticsplitter),
 which does the same for Meshtastic.
 
@@ -130,9 +135,10 @@ which does the same for Meshtastic.
 ## Build
 
 Each [release](https://github.com/ogarcia/coresplitter/releases) has
-static binaries for Linux on x86_64 and aarch64, ready to run, with the
-web panel and without it, and without BLE support (see
-[Releases](#releases)). To build it yourself:
+static binaries for Linux on x86_64 and aarch64, ready to run, in three
+flavours (with the web panel and MQTT, with MQTT alone, and the proxy
+alone), and without BLE support (see [Releases](#releases)). To build it
+yourself:
 
 The default build excludes BLE support to avoid pulling in system
 dependencies (`dbus-1` headers):
@@ -143,8 +149,10 @@ cargo build --release
 
 The binary is at `target/release/coresplitter`. A build of your own says
 `dev` as its version. Add `--features panel` for the web panel (see
-[Panel](#panel)); it about doubles the size of the binary (some 11 MB
-against 6 MB, stripped).
+[Panel](#panel)) and `--features mqtt` to publish what the radio hears
+(see [MQTT](#mqtt)), or both, `--features panel,mqtt`. Stripped, the
+binary is some 6 MB alone, 8 MB with MQTT, 11 MB with the panel and
+13 MB with both.
 
 ### BLE support
 
@@ -222,6 +230,12 @@ cargo run --release --features ble -- \
 | `CORESPLITTER_PANEL_LISTEN` | Address of the [panel](#panel) (default: 127.0.0.1:5080; panel builds only) |
 | `CORESPLITTER_PANEL_TOKEN` | Token the panel asks for; none = open (panel builds only) |
 | `CORESPLITTER_NO_PANEL` | Don't serve the panel (panel builds only) |
+| `CORESPLITTER_MQTT_BROKER` | [MQTT](#mqtt) brokers to publish to, comma separated (mqtt builds only) |
+| `CORESPLITTER_MQTT_IATA` | The region in the topics, as `GAL` (mqtt builds only) |
+| `CORESPLITTER_MQTT_OWNER` | The owner's public key, in the brokers' tokens (mqtt builds only) |
+| `CORESPLITTER_MQTT_EMAIL` | The owner's email, in the brokers' tokens (mqtt builds only) |
+| `CORESPLITTER_MQTT_POSITION` | Publish the radio's position in its status (mqtt builds only) |
+| `CORESPLITTER_MQTT_STATUS_INTERVAL` | Seconds between the radio's statuses (default: 300; mqtt builds only) |
 
 ### Database maintenance
 
@@ -325,6 +339,77 @@ curl -H 'X-Coresplitter-Token: s3cret' http://127.0.0.1:5080/api/v1/radio
 The reference and its document stay open: they tell how to ask, not what
 the splitter knows.
 
+### MQTT
+
+Built with `--features mqtt`, the splitter can be a MeshCore observer:
+every packet the radio hears goes to one or more MQTT brokers, as the
+observers' firmware and bridges (meshcore-packet-capture,
+meshcoretomqtt) publish it, for [Meshview
+Core](https://github.com/meshview/core), LetsMesh's analyzer, CoreScope
+and the like. No other program is needed beside it, and the apps keep
+the radio as before.
+
+```bash
+coresplitter --tcp-backend-host 192.168.1.100 --mqtt-iata GAL \
+  --mqtt-broker 'mqtts://user:password@mqtt.example.org,letsmesh-eu'
+```
+
+What goes, under `meshcore/<IATA>/<the radio's public key>/`:
+
+- `packets`: each packet the radio logs as heard (its LOG_RX_DATA), with
+  its bytes as they were on the air (`raw`), its SNR, RSSI and the
+  firmware's score, its hash, type, route and lengths, and when it was
+  heard. Whoever reads it decodes `raw` as the firmware does; the rest
+  is there for those who read it.
+- `status`, retained: `online`, with the radio's name, model, firmware,
+  radio settings (`freq,bw,sf,cr`), whether it repeats and its stats
+  (battery, uptime, noise floor, airtime, packets, errors), as it
+  connects and every `--mqtt-status-interval` seconds (300 by default);
+  `offline` when the radio goes, or the splitter stops. If the splitter
+  goes without a word, the broker says `offline` for it: it is its will.
+  Its position goes only with `--mqtt-position`.
+
+A companion radio does not say what it sends, so only what it hears is
+published, as the bridges of companions do.
+
+Each broker is a URL: `mqtt://` and `mqtts://` (TLS) over TCP, on 1883
+and 8883 by default; `ws://` and `wss://` over a WebSocket, on 80 and 443,
+asking for `/mqtt` unless the URL has a path. A user and password go
+before the host, percent-encoded. Options go after a `?`, separated by
+`&`:
+
+| Option | |
+|---|---|
+| `token` | A token the radio signs as the password, `v1_<KEY>` as the user, as LetsMesh's analyzer and the brokers like it want |
+| `iata=XXX` | This broker's region, instead of `--mqtt-iata` |
+| `prefix=x` | The topics' first part, `meshcore` by default |
+| `version=5`, `version=3.1.1` | Only that version of MQTT; by default MQTT 5 is tried first and 3.1.1 after |
+
+`letsmesh-eu` and `letsmesh-us` stand for LetsMesh's analyzer brokers
+(`wss://mqtt-eu-v1.letsmesh.net/mqtt?token` and the American one), and
+take the same options after their name. A private broker and LetsMesh's,
+each in its own region:
+
+```bash
+coresplitter --tcp-backend-host 192.168.1.100 \
+  --mqtt-broker 'wss://user:password@mqtt.example.org/?iata=GAL,letsmesh-eu?iata=VGO'
+```
+
+With `--mqtt-iata` they all go in that region but those that say their
+own; a broker left with no region at all stops the splitter at the start,
+saying which. The
+token is a JWT signed with the radio's own key: the splitter has the
+radio sign it (SIGN_START, SIGN_DATA, SIGN_FINISH), so the key never
+leaves it. It says the radio's public key, the broker, when it was made
+and when it ends (a day later, and a new one is made before), the
+splitter's version, and the owner's key and email if given
+(`--mqtt-owner`, `--mqtt-email`).
+
+The region is that of the mesh, usually the IATA code of its nearest
+airport; ask the broker's people which one they use. The panel shows
+each broker, connected or why not, and what was published to it, in its
+splitter section (`/api/v1/mqtt`).
+
 ### Running as a systemd service
 
 Install the binary as `/usr/local/bin/coresplitter` and create
@@ -398,7 +483,7 @@ FAKE_MESHCORE=/path/to/fake-meshcore python3 tools/test_proxy.py
 All tests run sequentially against one proxy and one fake radio, spawned
 for the run and cleaned up after it.
 
-### Current tests (24 cases, 45 assertions)
+### Current tests (25 cases, 49 assertions)
 
 | # | Test | Description |
 |---|------|-------------|
@@ -426,6 +511,7 @@ for the run and cleaned up after it.
 | 22 | Request jumps the sync | With the radio slow on GET_CHANNEL, a request sent while the proxy resyncs after reconnecting is answered at once instead of waiting behind the 40 channel reads |
 | 23 | Message layout per version | A v1 and a v3 client get the same message in their own layout (0x07/0x08 vs 0x10/0x11); their DEVICE_QUERY never reaches the radio |
 | 24 | Radio reboot | An app's CMD_REBOOT ("reboot" after the byte), then the panel's, reboot the fake radio: the app gets no answer, its connection closes, and the proxy comes back with the radio (the panel's only in panel builds; skipped with a fake that does not reboot) |
+| 25 | MQTT | With mosquitto on a free port: the status goes `online`, retained, on `meshcore/TST/<KEY>/status`, and again with the radio's stats; an advert the radio hears goes to `packets` with its raw bytes, hash, signal and score; the radio rebooting goes `offline` and back `online` (mqtt builds only, and only where `mosquitto` is installed) |
 
 ### Fake radio
 
@@ -447,31 +533,34 @@ coresplitter --serial /tmp/ttyFAKE
 
 ## Container
 
-The image comes in two flavours:
+The image comes in three flavours:
 
 - **full**, with the [web panel](#panel) listening on port 5080 of the
   container (publish it to reach it, and give it a token if it is reached
-  by more than you);
-- **slim**, the proxy alone, a binary half the size.
+  by more than you) and [MQTT](#mqtt);
+- **mqtt**, the proxy and MQTT, without the panel;
+- **slim**, the proxy alone, a binary half the size of the full one.
 
 | Tag | Flavour |
 | --- | --- |
 | `latest`, `master`, `12` | full (`master` is an alias of `latest`, kept for those who follow it) |
+| `mqtt`, `12-mqtt` | mqtt |
 | `slim`, `12-slim` | slim |
 
 A multi-stage `Containerfile` is included. Built locally, it compiles the
-binary from source; the full flavour is the default, `--target slim`
-builds the other:
+binary from source; the full flavour is the default, `--target mqtt` and
+`--target slim` build the others:
 
 ```bash
 docker build -t coresplitter -f Containerfile .
+docker build --target mqtt -t coresplitter:mqtt -f Containerfile .
 docker build --target slim -t coresplitter:slim -f Containerfile .
 docker run --rm coresplitter --help
 ```
 
-Each release compiles static musl binaries of both flavours for amd64 and
+Each release compiles static musl binaries of every flavour for amd64 and
 arm64 on native runners (with a cargo cache) and injects them with
-`--build-arg BUILDER=prebuilt`, publishing both multi-arch images to
+`--build-arg BUILDER=prebuilt`, publishing the multi-arch images to
 `ghcr.io/ogarcia/coresplitter`. Base image versions live in
 `versions.env`.
 
@@ -523,9 +612,11 @@ systemd's. Once the checks pass, CI tags it, publishes a GitHub release
 with static binaries for `x86_64-unknown-linux-musl` and
 `aarch64-unknown-linux-musl` (and their `SHA256SUMS`) and the commits
 since the last one, and pushes its container images. Binaries and images
-come with the web panel (`coresplitter-12-<target>.tar.gz`, image
-`latest`) and without it (`coresplitter-12-slim-<target>.tar.gz`, image
-`slim`). `coresplitter --version` says which version a binary is.
+come with the web panel and MQTT (`coresplitter-12-<target>.tar.gz`,
+image `latest`), with MQTT alone (`coresplitter-12-mqtt-<target>.tar.gz`,
+image `mqtt`) and as the proxy alone
+(`coresplitter-12-slim-<target>.tar.gz`, image `slim`).
+`coresplitter --version` says which version a binary is.
 
 The release binaries and the images are built without BLE support, which
 links against the system's D-Bus library: for BLE, build it yourself (see

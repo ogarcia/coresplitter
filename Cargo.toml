@@ -29,6 +29,9 @@ panel = [
     "dep:qrcode",
     "dep:sha2",
 ]
+# The radio as a MeshCore observer, publishing what it hears to MQTT
+# brokers; see the MQTT section of the README.
+mqtt = ["dep:lora-mqtt", "dep:rustls", "dep:webpki-roots", "dep:sha2"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -60,6 +63,11 @@ utoipa-scalar = { version = "0.4.0", features = ["axum"], optional = true }
 # The radio as a contact to share: its link's QR code.
 qrcode = { version = "0.15", default-features = false, features = ["svg"], optional = true }
 sha2 = { version = "0.11", optional = true }
+
+# MQTT, only with `--features mqtt`.
+lora-mqtt = { version = "0.1.2", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

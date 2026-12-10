@@ -2075,6 +2075,35 @@ async function loadDatabase() {
     db.raw_rx && `${db.raw_rx.toLocaleString()} raw frames recorded`));
 }
 
+// --- MQTT: the brokers the radio publishes what it hears to ---
+
+const LINKS = {
+  connected: ["ok", "●", "connected"],
+  connecting: ["warn", "◐", "connecting"],
+  radio: ["faint", "○", "waiting for the radio"],
+  waiting: ["bad", "●", "not connected"],
+};
+
+async function loadMqtt() {
+  const mqtt = await api("/mqtt");
+  $("mqtt-block").hidden = !mqtt.brokers.length;
+  $("mqtt-lines").replaceChildren(...mqtt.brokers.map((b) => {
+    const [tone, dot, said] = LINKS[b.link] ?? ["faint", "○", b.link];
+    const state = b.link === "connected" ? `${said} ${since(b.since)} · ${b.version}` : said;
+    const sent = b.packets
+      ? `${plural(b.packets, "packet")} published · last ${ago(b.last_packet)}`
+      : "no packet published yet";
+    return el("div", { className: "line-row app-line" },
+      el("span", { className: tone, title: said }, dot),
+      el("div", { className: "grow" },
+        el("b", {}, b.name),
+        el("div", { className: "dim" }, state),
+        b.topic ? el("div", { className: "dim clip", title: b.topic }, b.topic) : "",
+        el("div", { className: "dim" }, sent),
+        b.last_error && b.link !== "connected" ? el("div", { className: "bad" }, b.last_error) : ""));
+  }));
+}
+
 // --- Doing things ---
 
 const DOINGS = {
@@ -2317,12 +2346,12 @@ function drawStatus() {
 
 const LOADERS = {
   radio: loadRadio, clients: loadClients, contacts: loadContacts, channels: loadChannels, messages: loadMessages,
-  database: loadDatabase, frames: loadFrames, stats: loadStats, health: loadHealth, activity: loadActivity, preview: loadPreview,
+  database: loadDatabase, mqtt: loadMqtt, frames: loadFrames, stats: loadStats, health: loadHealth, activity: loadActivity, preview: loadPreview,
 };
 // What each section needs read when it is shown, beyond what is always kept current.
 const SHOWN = {
   status: ["health", "stats", "preview"], radio: ["health"],
-  traffic: ["stats", "frames"], splitter: ["activity", "database"],
+  traffic: ["stats", "frames"], splitter: ["activity", "database", "mqtt"],
 };
 function refreshShown() {
   for (const kind of SHOWN[current] || []) refresh(kind);
@@ -2364,7 +2393,10 @@ function live() {
   // The browser tries again by itself; the page says it meanwhile.
   events.onerror = () => ($("live-tag").hidden = false);
   events.addEventListener("resync", refreshAll);
-  events.addEventListener("radio", () => refresh("radio"));
+  events.addEventListener("radio", () => {
+    refresh("radio");
+    if (current === "splitter") refresh("mqtt");
+  });
   events.addEventListener("clients", () => refresh("clients"));
   events.addEventListener("contacts", () => refresh("contacts"));
   events.addEventListener("channels", () => refresh("channels"));
@@ -2372,6 +2404,7 @@ function live() {
     if (current === "traffic") refresh("frames");
     if (current === "status") refresh("preview");
     if (current === "status" || current === "traffic") refresh("stats");
+    if (current === "splitter") refresh("mqtt");
   });
   events.addEventListener("activity", () => refresh("activity"));
   events.addEventListener("message", () => {
@@ -2387,7 +2420,10 @@ live();
 // Relative times ("3m ago") get old: draw again now and then.
 setInterval(() => {
   refresh("radio");
-  if (current === "splitter") refresh("clients");
+  if (current === "splitter") {
+    refresh("clients");
+    refresh("mqtt");
+  }
   if (current === "contacts") drawContacts();
   if (current === "status" || current === "traffic") refresh("stats");
   // The splitter asks the radio how it is every two minutes.

@@ -141,6 +141,10 @@ class FakeRadio:
 radio = FakeRadio()
 # The panel's port, when the proxy is built with it.
 PANEL_PORT = None
+# With `--features mqtt` and mosquitto installed: the broker the proxy
+# publishes to, and what a subscriber to all of it heard, as JSON lines.
+MQTT_PORT = None
+MQTT_HEARD = None
 
 
 async def _injected(c, text, direct=False):
@@ -906,6 +910,97 @@ async def test_radio_reboot(proxy_port):
     await rebooted("panel", by_panel)
 
 
+def mqtt_heard() -> list[tuple[str, dict]]:
+    """What the subscriber has heard so far: topic and payload."""
+    heard = []
+    for line in MQTT_HEARD.read_text().splitlines():
+        topic, _, payload = line.partition(" ")
+        try:
+            heard.append((topic, json.loads(payload)))
+        except json.JSONDecodeError:
+            pass
+    return heard
+
+
+async def mqtt_wait(pred, after=0, timeout=15):
+    """The first message past `after` that `pred` takes, and its index."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        heard = mqtt_heard()
+        for i, (topic, payload) in enumerate(heard[after:], after):
+            if pred(topic, payload):
+                return i, topic, payload
+        await asyncio.sleep(0.2)
+    return None
+
+
+async def test_mqtt(proxy_port):
+    log.info("--- Test 25: What the radio hears, published to MQTT ---")
+    if MQTT_PORT is None:
+        log.info("  SKIP: no mqtt in this build, or no mosquitto here")
+        return
+    status = lambda t, p: t.endswith("/status")
+    found = await mqtt_wait(lambda t, p: status(t, p) and p.get("status") == "online")
+    if not found:
+        fail("no online status published")
+        return
+    # The radio as it is now: the last online status. Earlier tests may
+    # have had it change who it is, and the proxy follow it.
+    topic, online = [(t, p) for t, p in mqtt_heard() if status(t, p) and p.get("status") == "online"][-1]
+    base = topic.rsplit("/", 1)[0]
+    prefix, region, key = base.split("/")
+    if (prefix, region) != ("meshcore", "TST") or len(key) != 64 or key != key.upper():
+        fail(f"status on {topic}, not meshcore/TST/<KEY>/status")
+        return
+    if online.get("origin_id") != key or online.get("origin") != "FakeRadio" or "radio" not in online:
+        fail(f"the status does not say who it is: {online}")
+        return
+    ok(f"online status on {topic}")
+
+    # Stats come with the first poll, and the status goes again with them.
+    if await mqtt_wait(lambda t, p: status(t, p) and "stats" in p and p["stats"].get("uptime_secs") is not None):
+        ok("the status carries the radio's stats")
+    else:
+        fail("no status with stats")
+
+    mark = len(mqtt_heard())
+    radio.command("advert")
+    found = await mqtt_wait(lambda t, p: t == f"{base}/packets", after=mark)
+    if not found:
+        fail("an advert heard was not published")
+        return
+    _, _, packet = found
+    raw = bytes.fromhex(packet.get("raw", ""))
+    shape = (
+        packet.get("type") == "PACKET"
+        and packet.get("direction") == "rx"
+        and packet.get("origin_id") == key
+        and packet.get("packet_type") == "4"
+        and packet.get("len") == str(len(raw))
+        and len(packet.get("hash", "")) == 16
+        and packet.get("SNR") is not None
+        and packet.get("RSSI") is not None
+        and packet.get("score", "").isdigit()
+    )
+    if shape:
+        ok("the advert published as observers do: raw, hash, signal, score")
+    else:
+        fail(f"the packet published is not an observer's: {packet}")
+
+    # The radio goes and comes back: offline, then online, retained.
+    mark = len(mqtt_heard())
+    radio.command("reboot 3")
+    off = await mqtt_wait(lambda t, p: status(t, p) and p.get("status") == "offline", after=mark)
+    if not off:
+        fail("no offline status while the radio was away")
+        return
+    back = await mqtt_wait(lambda t, p: status(t, p) and p.get("status") == "online", after=off[0], timeout=30)
+    if back:
+        ok("offline while the radio rebooted, online once it was back")
+    else:
+        fail("no online status once the radio was back")
+
+
 async def test_request_jumps_sync(proxy_port):
     log.info("--- Test 22: A client request does not wait behind the sync ---")
     # Make the radio slow on GET_CHANNEL and drop its link: the sync the
@@ -1482,6 +1577,20 @@ async def main():
     if "--panel-listen" in help_text:
         PANEL_PORT = await find_free_port()
     panel_args = ["--panel-listen", f"127.0.0.1:{PANEL_PORT}"] if PANEL_PORT else []
+    # Built with `--features mqtt`, a mosquitto of its own, if there is one.
+    global MQTT_PORT, MQTT_HEARD
+    mqtt_args, mqtt_procs = [], []
+    mosquitto = shutil.which("mosquitto") or (os.path.exists("/usr/sbin/mosquitto") and "/usr/sbin/mosquitto")
+    mosquitto_sub = shutil.which("mosquitto_sub") or (os.path.exists("/usr/sbin/mosquitto_sub") and "/usr/sbin/mosquitto_sub")
+    if "--mqtt-broker" in help_text and mosquitto and mosquitto_sub:
+        MQTT_PORT = await find_free_port()
+        MQTT_HEARD = radio.dir / "mqtt.log"
+        mqtt_procs.append(subprocess.Popen([mosquitto, "-p", str(MQTT_PORT)],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        await wait_for_port(MQTT_PORT)
+        mqtt_procs.append(subprocess.Popen([mosquitto_sub, "-p", str(MQTT_PORT), "-t", "#", "-v"],
+                                           stdout=open(MQTT_HEARD, "w"), stderr=subprocess.DEVNULL))
+        mqtt_args = ["--mqtt-broker", f"mqtt://127.0.0.1:{MQTT_PORT}", "--mqtt-iata", "tst"]
     proxy_proc = await asyncio.create_subprocess_exec(
         proxy_bin,
         "--tcp-backend-host", "127.0.0.1",
@@ -1490,6 +1599,7 @@ async def main():
         "--data-dir", DATA_DIR,
         "--log-level", "info",
         *panel_args,
+        *mqtt_args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
 
@@ -1509,6 +1619,8 @@ async def main():
     if not ok:
         log.error("Proxy no responde en puerto %d", proxy_port)
         await radio.stop()
+        for proc in mqtt_procs:
+            proc.terminate()
         return
     log.info("Proxy ready on port %d", proxy_port)
 
@@ -1536,6 +1648,7 @@ async def main():
     await test_reconnect_tcp(proxy_port)
     await test_radio_reboot(proxy_port)
     await test_request_jumps_sync(proxy_port)
+    await test_mqtt(proxy_port)
 
     total = PASS + FAIL
     log.info("=" * 40)
@@ -1551,6 +1664,9 @@ async def main():
         except asyncio.TimeoutError:
             proxy_proc.kill()
     await radio.stop()
+    for proc in reversed(mqtt_procs):
+        proc.terminate()
+        proc.wait(timeout=5)
     if FAIL:
         log.error("radio log: %s", radio.dir / "radio.log")
     else:
