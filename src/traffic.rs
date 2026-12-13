@@ -132,8 +132,9 @@ mod imp {
     const HEALTH_MAX: usize = 720;
     /// Hours the histogram covers.
     const HOURS: i64 = 24;
-    /// Hops the histogram tells apart; the last counts those and more.
-    const HOPS: usize = 9;
+    /// Hops the histogram tells apart: from none to 64, the most a MeshCore
+    /// path holds; the last counts those and more.
+    const HOPS: usize = 65;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
     #[serde(rename_all = "snake_case")]
@@ -437,7 +438,8 @@ mod imp {
         apps: BTreeMap<(u16, Option<String>), AppCount>,
         heard: HeardStats,
         types: BTreeMap<String, TypeCount>,
-        hops: [u64; HOPS],
+        /// HOPS long.
+        hops: Vec<u64>,
         signal: SignalSums,
         health: VecDeque<HealthSample>,
         /// The sample being taken, from the answers to a health poll.
@@ -510,6 +512,7 @@ mod imp {
         pub fn new() -> Self {
             Self {
                 started: chrono::Utc::now().timestamp(),
+                hops: vec![0; HOPS],
                 ..Default::default()
             }
         }
@@ -1048,6 +1051,8 @@ mod imp {
             let mut t = Traffic::new();
             let seq = t.radio_frame_at(&heard_advert(-34, -90, 2), 0);
             t.radio_frame_at(&heard_advert(20, -60, 0), 0);
+            // Far past Meshtastic's 7, as the MeshCore mesh often is.
+            t.radio_frame_at(&heard_advert(20, -100, 20), 0);
             t.delivered(Some(seq), || Delivery::Everybody);
 
             let frame = t.frame(seq).unwrap();
@@ -1061,21 +1066,23 @@ mod imp {
             assert_eq!(frame.delivery, Some(Delivery::Everybody));
 
             let stats = t.stats_at(0);
-            assert_eq!(stats.counts.pushes, 2);
-            assert_eq!(stats.heard.packets, 2);
-            assert_eq!(stats.heard.types[0].count, 2);
+            assert_eq!(stats.counts.pushes, 3);
+            assert_eq!(stats.heard.packets, 3);
+            assert_eq!(stats.heard.types[0].count, 3);
+            assert_eq!(stats.heard.hops.len(), 65);
             assert_eq!(stats.heard.hops[0..3], [1, 0, 1]);
+            assert_eq!(stats.heard.hops[20], 1);
             // Only the one heard from its sender says how it is heard.
             assert_eq!(stats.heard.signal.direct, 1);
             assert_eq!(stats.heard.signal.rssi_max, Some(-60));
-            assert_eq!(stats.hourly.last().unwrap().heard, 2);
+            assert_eq!(stats.hourly.last().unwrap().heard, 3);
             let heard_only = t.frames(&Filter {
                 limit: 10,
                 heard: true,
                 payload_type: Some("advert".into()),
                 ..Default::default()
             });
-            assert_eq!(heard_only.len(), 2);
+            assert_eq!(heard_only.len(), 3);
         }
 
         #[test]

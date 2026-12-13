@@ -1958,11 +1958,15 @@ async function loadStats() {
     : [el("p", { className: "faint" }, "nothing heard yet")]));
   $("stats-routes").replaceChildren(...(heard.packets ? joined(`${heard.flood} flood`, `${heard.direct} direct`) : []));
 
-  // Hops: a bar each, straight from the sender to the last, which counts
-  // those and more.
-  const last = heard.hops.length - 1;
-  const hops = heard.hops.map((n, i) => ({ label: i === 0 ? "d" : i === last ? `${i}+` : String(i), heard: n, sent: 0 }));
-  $("stats-hops").replaceChildren(columns(hops, (b) => b.label, { W: chartWidth("stats-hops"), H: 32, every: 1, single: true }));
+  // Hops: a bar each, straight from the sender to the most seen, 8 at
+  // least; a MeshCore path goes up to 64, the last counting those and more.
+  // The labels thin out as the bars grow in number.
+  const cap = heard.hops.length - 1;
+  const most = heard.hops.reduce((m, n, i) => (n ? i : m), 0);
+  const hops = heard.hops.slice(0, Math.max(8, most) + 1)
+    .map((n, i) => ({ label: i === 0 ? "d" : i === cap ? `${i}+` : String(i), heard: n, sent: 0 }));
+  const every = hops.length <= 12 ? 1 : hops.length <= 24 ? 2 : hops.length <= 48 ? 5 : 10;
+  $("stats-hops").replaceChildren(columns(hops, (b) => b.label, { W: chartWidth("stats-hops"), H: 32, every, single: true }));
   const sig = heard.signal;
   const range = (min, avg, max, digits, unit) => `${avg.toFixed(digits)} ${unit} (${min.toFixed(digits)}…${max.toFixed(digits)})`;
   $("stats-signal").replaceChildren(...kv([
