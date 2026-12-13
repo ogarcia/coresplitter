@@ -1760,6 +1760,10 @@ function stepFrame(by) {
 
 const learn = (page) => page.forEach((f) => codes.set(f.name, f.code));
 
+// Grows whenever the log, or the status page's, is read anew, so an answer
+// to the filters before is told apart and dropped.
+let framesAsked = 0;
+
 // New ones on top, unless paused.
 async function loadFrames() {
   if (!$("f-live").checked && frames.length) return;
@@ -1773,7 +1777,10 @@ async function loadFrames() {
   const newest = frames[0]?.seq;
   q.set("limit", "100");
   if (newest) q.set("after", newest);
+  const asked = framesAsked;
   const page = await api(`/frames?${q}`);
+  // The filters changed while it was on its way: it answers the old ones.
+  if (asked !== framesAsked) return;
   learn(page);
   if (!newest) $("frames-more").hidden = page.length < 100;
   frames = [...page, ...frames].slice(0, LOG_SHOWN);
@@ -1781,6 +1788,7 @@ async function loadFrames() {
 }
 
 function reloadFrames() {
+  framesAsked++;
   frames = [];
   chosenSeq = null;
   refresh("frames");
@@ -1806,7 +1814,9 @@ async function loadOlder() {
     const q = filterQuery();
     q.set("limit", "100");
     q.set("before", oldest);
+    const asked = framesAsked;
     const page = await api(`/frames?${q}`);
+    if (asked !== framesAsked) return;
     learn(page);
     frames.push(...page);
     $("frames-more").hidden = page.length < 100;
@@ -2238,6 +2248,7 @@ function setHeard(on) {
   // A type is of packets heard: with them off, any.
   if (!on) $("f-type").value = "";
   kept.set("heard", on ? "yes" : null);
+  framesAsked++;
   preview = [];
   frames = [];
   chosenSeq = null;
@@ -2261,7 +2272,9 @@ async function loadPreview() {
   const q = new URLSearchParams({ limit: String(statusFrames()) });
   if (newest) q.set("after", newest);
   if ($("st-heard").checked) q.set("heard", "true");
+  const asked = framesAsked;
   const page = await api(`/frames?${q}`);
+  if (asked !== framesAsked) return;
   learn(page);
   preview = [...page, ...preview].slice(0, statusFrames());
   const none = $("st-heard").checked ? "nothing heard yet" : "nothing yet";
@@ -2385,6 +2398,7 @@ function refreshAll() {
   // Names and channels first: the rest shows them.
   Promise.all([loadContacts(), loadChannels(), loadRadio()]).catch(() => {}).finally(() => {
     for (const kind of ["clients", "messages", "database", "stats"]) refresh(kind);
+    framesAsked++;
     frames = [];
     preview = [];
     activity = [];
