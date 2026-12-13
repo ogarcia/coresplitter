@@ -214,10 +214,10 @@ let chatAtEnd = true;
 
 // The keys each section answers to, said at the foot of the page.
 const KEYS = {
-  status: [["1–6", "sections"], ["h", "heard only"], ["?", "settings & keys"]],
+  status: [["1–6", "sections"], ["o", "ours"], ["?", "settings & keys"]],
   radio: [["1–6", "sections"], ["[ ]", "previous · next part"], ["/", "find"], ["q", "share"], ["r t a f c b", "commands"], ["?", "settings & keys"]],
   contacts: [["1–6", "sections"], ["/", "find"], ["j k", "move"], ["o", "order by"], ["enter", "all of it"], ["q", "share"], ["?", "settings & keys"]],
-  traffic: [["1–6", "sections"], ["/", "a code's"], ["j k", "move"], ["enter", "open it"], ["h", "heard only"], ["p", "pause"], ["?", "settings & keys"]],
+  traffic: [["1–6", "sections"], ["/", "a code's"], ["j k", "move"], ["enter", "open it"], ["o", "ours"], ["p", "pause"], ["?", "settings & keys"]],
   chat: [["1–6", "sections"], ["/", "find"], ["j k", "previous · next"], ["?", "settings & keys"]],
   splitter: [["1–6", "sections"], ["/", "find"], ["p", "pause"], ["?", "settings & keys"]],
 };
@@ -271,8 +271,8 @@ document.addEventListener("keydown", (e) => {
     openSettings();
     return;
   }
-  if (current === "status" && e.key === "h") {
-    $("st-heard").click();
+  if (current === "status" && e.key === "o") {
+    $("st-ours").click();
     return;
   }
   if (current === "contacts") {
@@ -319,7 +319,7 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "j" || e.key === "ArrowDown") return e.preventDefault(), stepFrame(1);
     if (e.key === "k" || e.key === "ArrowUp") return e.preventDefault(), stepFrame(-1);
     if (e.key === "p") return $("f-live").click();
-    if (e.key === "h") return $("f-heard").click();
+    if (e.key === "o") return $("f-ours").click();
     if (e.key === "Enter" && chosenSeq != null) return e.preventDefault(), showFrame(chosenSeq);
   }
   if (current === "radio") {
@@ -1694,7 +1694,7 @@ function filterQuery() {
     const v = $(id).value.trim();
     if (v) q.set(key, v);
   }
-  if ($("f-heard").checked) q.set("heard", "true");
+  if (!$("f-ours").checked) q.set("heard", "true");
   const type = $("f-type").value;
   if (type) q.set("heard", "true"), q.set("payload_type", type);
   const code = codeAsked();
@@ -1793,12 +1793,22 @@ function reloadFrames() {
   chosenSeq = null;
   refresh("frames");
 }
-for (const id of ["f-direction", "f-party", "f-port"]) $(id).addEventListener("change", () => ($(id).blur(), reloadFrames()));
+// What only our own frames have turns them on: a way to the radio, a who,
+// a port, or a code that is not LOG_DATA, the packets heard.
+const LOG_DATA = 0x88;
+function reloadOurs() {
+  const code = codeAsked();
+  const ours = $("f-direction").value === "to_radio" || $("f-party").value || $("f-port").value
+    || (code != null && code !== LOG_DATA);
+  if (ours && !$("f-ours").checked) setOurs(true);
+  else reloadFrames();
+}
+for (const id of ["f-direction", "f-party", "f-port"]) $(id).addEventListener("change", () => ($(id).blur(), reloadOurs()));
 // The box filters as it is typed, a moment after the last key.
 let codeTyping;
 $("f-code").addEventListener("input", () => {
   clearTimeout(codeTyping);
-  codeTyping = setTimeout(reloadFrames, 300);
+  codeTyping = setTimeout(reloadOurs, 300);
 });
 $("f-code").addEventListener("keydown", (e) => e.key === "Enter" && e.target.blur());
 $("f-live").addEventListener("change", () => ($("f-live").checked ? refresh("frames") : drawFilterSaid()));
@@ -2241,13 +2251,15 @@ let preview = [];
 
 // Whether the live traffic shows only the packets the radio heard, kept in
 // this browser: the same in status and in the log, one switch moves both.
-// Both lists start again, whichever is shown: the other reads itself anew,
-// with the switch as it is, when it is shown.
-function setHeard(on) {
-  $("st-heard").checked = $("f-heard").checked = on;
-  // A type is of packets heard: with them off, any.
-  if (!on) $("f-type").value = "";
-  kept.set("heard", on ? "yes" : null);
+// Our own frames, those between the apps, the splitter and the radio, are
+// shown with the packets heard only when asked for: off, the lists show
+// what the radio heard. Both lists start again, whichever is shown: the
+// other reads itself anew, with the switch as it is, when it is shown.
+function setOurs(on) {
+  $("st-ours").checked = $("f-ours").checked = on;
+  // A type is of packets heard: with ours on, any.
+  if (on) $("f-type").value = "";
+  kept.set("ours", on ? "yes" : null);
   framesAsked++;
   preview = [];
   frames = [];
@@ -2258,12 +2270,12 @@ function setHeard(on) {
   if (current === "traffic") refresh("frames");
   else $("frames-rows").replaceChildren(), $("frames-lines").replaceChildren();
 }
-$("st-heard").checked = $("f-heard").checked = kept.get("heard") === "yes";
-for (const id of ["st-heard", "f-heard"]) $(id).addEventListener("change", () => ($(id).blur(), setHeard($(id).checked)));
-// A type chosen is of the packets heard: they go on too.
+$("st-ours").checked = $("f-ours").checked = kept.get("ours") === "yes";
+for (const id of ["st-ours", "f-ours"]) $(id).addEventListener("change", () => ($(id).blur(), setOurs($(id).checked)));
+// A type chosen is of the packets heard: ours go off.
 $("f-type").addEventListener("change", () => {
   $("f-type").blur();
-  if ($("f-type").value && !$("f-heard").checked) setHeard(true);
+  if ($("f-type").value && $("f-ours").checked) setOurs(false);
   else reloadFrames();
 });
 
@@ -2271,13 +2283,13 @@ async function loadPreview() {
   const newest = preview[0]?.seq;
   const q = new URLSearchParams({ limit: String(statusFrames()) });
   if (newest) q.set("after", newest);
-  if ($("st-heard").checked) q.set("heard", "true");
+  if (!$("st-ours").checked) q.set("heard", "true");
   const asked = framesAsked;
   const page = await api(`/frames?${q}`);
   if (asked !== framesAsked) return;
   learn(page);
   preview = [...page, ...preview].slice(0, statusFrames());
-  const none = $("st-heard").checked ? "nothing heard yet" : "nothing yet";
+  const none = $("st-ours").checked ? "nothing yet" : "nothing heard yet";
   const fresh = (f) => newest != null && f.seq > newest;
   $("st-frames").replaceChildren(...(preview.length
     ? preview.map((f) => frameRow(f, fresh(f)))

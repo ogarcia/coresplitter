@@ -69,7 +69,7 @@
         </div>
         <div class="live">
           <h2 class="with-tools">traffic, live <span class="ok" id="st-rate"></span>
-            <label class="check aside-check"><input type="checkbox" id="st-heard" /> <span class="long">heard packets only</span><span class="short">heard</span> <kbd>h</kbd></label>
+            <label class="check aside-check"><input type="checkbox" id="st-ours" /> <span class="long">our own frames</span><span class="short">ours</span> <kbd>o</kbd></label>
             <span class="aside">a frame opens on a click · 4 for the whole log</span></h2>
           <div class="table">
             <table class="packets frames wide-only">
@@ -211,7 +211,7 @@
                 <label class="pick">port <select id="f-port"><option value="">any</option></select></label>
                 <label class="pick" title="Only the packets heard of this type">type <select id="f-type"><option value="">any</option></select></label>
                 <span class="switches">
-                  <label class="check" title="Only the packets the radio heard (h)"><input id="f-heard" type="checkbox" /> heard <kbd>h</kbd></label>
+                  <label class="check" title="The frames between the apps, the splitter and the radio too, not only the packets heard (o)"><input id="f-ours" type="checkbox" /> ours <kbd>o</kbd></label>
                   <label class="check" title="New frames on top as they come (p)"><input id="f-live" type="checkbox" checked /> live <kbd>p</kbd></label>
                 </span>
                 <span class="aside" id="f-said"></span>
@@ -428,7 +428,7 @@
           <section class="keyblock" data-for="status">
             <h4><kbd>1</kbd> status</h4>
             <dl class="keylist">
-              <dt>h</dt><dd>heard packets only</dd>
+              <dt>o</dt><dd>our own frames too</dd>
             </dl>
           </section>
           <section class="keyblock" data-for="radio">
@@ -462,7 +462,7 @@
               <dt>/</dt><dd>frames of a code</dd>
               <dt>j k</dt><dd>next · previous frame</dd>
               <dt>enter</dt><dd>open it</dd>
-              <dt>h</dt><dd>heard packets only</dd>
+              <dt>o</dt><dd>our own frames too</dd>
               <dt>p</dt><dd>pause the log</dd>
             </dl>
           </section>
