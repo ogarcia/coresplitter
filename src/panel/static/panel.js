@@ -733,12 +733,30 @@ function drawParts() {
       return { p, c: { ...c, rows: whole ? c.rows : c.rows.filter(([l, v]) => `${l} ${text(v)}`.toLowerCase().includes(find)) } };
     })).filter((x) => x.c.rows.length);
     $("rd-gist").replaceChildren(found.length ? `found in ${plural(found.length, "card")} · a title opens its part` : "nothing matches");
-    $("rd-settings").replaceChildren(...found.map(({ p, c }) => card(c, p)));
+    $("rd-settings").replaceChildren(...stacks(found.map(({ c }) => c), found.map(({ p, c }) => card(c, p))));
     return;
   }
   const cards = partCards(radioPart);
   $("rd-gist").replaceChildren(...(GISTS[radioPart]() || [el("span", { className: "faint" }, NOT_YET[radioPart])]));
-  $("rd-settings").replaceChildren(...(cards.length ? cards.map((c) => card(c)) : []));
+  $("rd-settings").replaceChildren(...stacks(cards, cards.map((c) => card(c))));
+}
+
+// The cards in two stacks, in order: the first ones on the left, as many as
+// leave the two the least apart, by rows; on a tie the left takes more. Said
+// by the rows, not the drawn heights, so a card never moves from one side to
+// the other as the page draws again.
+function stacks(cards, drawn) {
+  if (!cards.length) return [];
+  const rows = cards.map((c) => c.rows.length + 1);
+  const all = rows.reduce((a, b) => a + b, 0);
+  let left = 0, best = 0, gap = Infinity;
+  for (let k = 1; k <= cards.length; k++) {
+    left += rows[k - 1];
+    const d = Math.abs(all - 2 * left);
+    if (d <= gap) (gap = d), (best = k);
+    else break;
+  }
+  return [el("div", { className: "stack" }, ...drawn.slice(0, best)), el("div", { className: "stack" }, ...drawn.slice(best))];
 }
 
 function choosePart(id) {

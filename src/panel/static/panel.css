@@ -757,7 +757,7 @@ table.nodes { border-collapse: separate; border-spacing: 0; }
 #node-title:focus, #forget-title:focus { outline: none; }
 dialog#forget-dialog { width: min(480px, calc(100vw - 32px)); }
 .forget-body .hint { margin: 2px 0 14px 0; }
-#radio .settings { columns: 2 320px; column-gap: 40px; }
+#radio .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 40px; align-items: start; }
 #radio .card h4 { break-after: avoid; }
 #radio .card .field { grid-template-columns: minmax(12ch, 1fr) minmax(0, max-content); }
 #radio .card .field .value { text-align: right; }
@@ -977,7 +977,7 @@ dialog#chart-dialog { width: min(1000px, calc(100vw - 32px)); }
   .config-tools .pick { flex: none; }
   .subtabs { flex-wrap: nowrap; overflow-x: auto; }
   .subtabs button { flex: none; }
-  #radio .settings { columns: 1; }
+  #radio .settings { grid-template-columns: minmax(0, 1fr); }
   footer .version { margin: 0; }
   .said { bottom: 12px; }
   main h2 .aside-check kbd { display: none; }
