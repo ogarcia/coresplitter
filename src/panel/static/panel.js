@@ -123,12 +123,12 @@ function offBy(far) {
 // it, the clock command (t).
 function radioClock() {
   const c = radio.clock;
-  if (!c) return el("span", { className: "clock-line dim" }, "not read yet");
+  if (!c) return el("span", { className: "one-line dim" }, "not read yet");
   const told = `Read ${ago(c.at)}`;
   const off = c.ahead, far = Math.abs(off);
   const said = far <= 2 ? el("span", { className: "ok" }, "in step")
     : el("span", { className: far < 60 ? "dim" : "warn" }, `${offBy(far)} ${off > 0 ? "ahead" : "behind"}`);
-  return el("span", { className: "clock-line", title: far <= 2 ? told : `${told}. To set it, t` },
+  return el("span", { className: "one-line", title: far <= 2 ? told : `${told}. To set it, t` },
     el("span", { id: "rd-clock" }, radioTime()), " · ", said);
 }
 
@@ -490,10 +490,15 @@ async function loadRadio() {
 }
 
 // The radio's LoRa settings in a line: 869.618 MHz · 62.5 kHz · SF8 · CR8.
+// LoRa's own shorthand, to keep to one line: 869.618 MHz · SF8 BW62.5 CR8.
 function lora(me) {
   if (!me) return "";
-  return joined(`${me.frequency.toFixed(3)} MHz`, `${me.bandwidth} kHz`, `SF${me.spreading_factor}`, `CR${me.coding_rate}`);
+  return `${me.frequency.toFixed(3)} MHz · SF${me.spreading_factor} BW${me.bandwidth} CR${me.coding_rate}`;
 }
+
+// The same, in a row: if it is ever too long, cut, the whole as its title.
+const loraRow = (me) => (me ? el("span", { className: "one-line",
+  title: `${me.frequency.toFixed(3)} MHz, ${me.bandwidth} kHz wide, spreading factor ${me.spreading_factor}, coding rate 4/${me.coding_rate}` }, lora(me)) : "—");
 
 // The battery in volts, as the radio said it last.
 const volts = (mv) => (mv ? `${(mv / 1000).toFixed(2)} V` : "—");
@@ -709,7 +714,7 @@ function drawRadio() {
     ["clock", radioClock()],
     radio.state === "waiting" ? ["why", el("span", { className: "bad" }, radio.last_error || "—")] : null,
     radio.state === "waiting" && radio.next_attempt ? ["next try", inSecs(radio.next_attempt)] : null,
-    ["lora", me ? lora(me) : "—"],
+    ["lora", loraRow(me)],
     ["tx power", me ? `${me.tx_power} dBm` : "—"],
     ["contacts", dev ? `${contacts.size} of ${dev.max_contacts}` : String(contacts.size)],
     ["queue", radio.queue.in_flight ? joined(radio.queue.in_flight, `${radio.queue.waiting} waiting`) : radio.queue.waiting ? `${radio.queue.waiting} waiting` : "empty"],
@@ -2368,7 +2373,7 @@ function drawStatus() {
     radio?.state === "waiting" && radio.next_attempt ? ["next try", inSecs(radio.next_attempt)] : null,
     radio?.up_since ? ["since", `${hm(radio.up_since)} · ${radio.losses === 1 ? "lost once" : `lost ${radio.losses} times`}`] : null,
     ["hardware", dev ? `${dev.model} · ${dev.firmware}` : "—"],
-    ["lora", me ? lora(me) : "—"],
+    ["lora", loraRow(me)],
     ["queue", radio?.queue.in_flight ? joined(radio.queue.in_flight, `${radio.queue.waiting} waiting`) : radio?.queue.waiting ? `${radio.queue.waiting} waiting` : "empty"],
     s?.millivolts || radio?.battery ? ["battery", volts(s?.millivolts ?? radio.battery.millivolts)] : null,
     s?.air_rx != null ? ["air", `${s.air_rx.toFixed(1)} % busy · ${s.air_tx.toFixed(2)} % sending`] : null,
