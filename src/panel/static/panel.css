@@ -347,6 +347,7 @@ h3 { margin: 18px 0 8px; color: var(--muted); font-weight: 500; font-size: 11px;
 button.danger { color: var(--bad); }
 button.danger:hover { border-color: var(--bad); }
 button.small { padding: 1px 8px; font-size: 12px; }
+.clock-line { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 button:disabled { opacity: 0.4; cursor: default; }
 label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 label.inline input { width: 6em; }

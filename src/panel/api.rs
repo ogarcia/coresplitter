@@ -206,7 +206,21 @@ pub struct Radio {
     device: Option<DeviceInfo>,
     /// Its battery and storage as last read.
     battery: Option<BatteryReading>,
+    /// Its clock as last read: on connecting, every two minutes and after
+    /// it is set.
+    clock: Option<RadioClock>,
     queue: RadioQueue,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RadioClock {
+    /// The splitter's unix time when it was read.
+    at: i64,
+    /// The radio's unix time then.
+    time: u32,
+    /// How far the radio is ahead of the splitter, in seconds; behind if
+    /// negative.
+    ahead: i64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -242,6 +256,11 @@ async fn radio(State(state): State<AppState>) -> Result<Json<Radio>, ApiError> {
         battery: view
             .battery
             .map(|(at, battery)| BatteryReading { at, battery }),
+        clock: view.clock.map(|(at, time)| RadioClock {
+            at,
+            time,
+            ahead: i64::from(time) - at,
+        }),
         queue: RadioQueue {
             in_flight: view.in_flight,
             waiting: view.waiting,

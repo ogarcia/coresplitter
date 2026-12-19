@@ -320,7 +320,9 @@ it off.
 From it the radio can also be told to read its contacts and channels
 again, set its clock, reboot, forget a contact or the path to it (none
 of it goes on the air), and to send its advert, to the nodes that hear it
-or flooded (which does). Its own console, the one the apps have, opens
+or flooded (which does). Its clock is read as it connects and every two
+minutes, and shown going with how far it is from the splitter's; the
+firmware only moves it forward, so a radio ahead stays ahead. Its own console, the one the apps have, opens
 in a window: a line goes, what the radio says comes back. The splitter's
 database is looked after there too: its size and what it keeps, a copy to
 download, its free space given back, old messages deleted and app

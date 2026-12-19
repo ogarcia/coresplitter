@@ -447,6 +447,9 @@ pub struct RadioView {
     pub device_info: Option<DeviceInfo>,
     /// Its battery as last read, and when (unix time).
     pub battery: Option<(i64, Battery)>,
+    /// Its clock as last read: the splitter's unix time then, and the
+    /// radio's.
+    pub clock: Option<(i64, u32)>,
     /// Its stats as last read: core, radio and packets.
     #[cfg_attr(not(feature = "mqtt"), allow(dead_code))]
     pub stats: KeptStats,
@@ -649,6 +652,8 @@ pub struct Core {
     losses: u32,
     /// The battery as the radio last told it, and when.
     battery: Option<(i64, Battery)>,
+    /// The radio's clock as it last told it (CURR_TIME), and when.
+    clock: Option<(i64, u32)>,
     /// What went through, for the panel; nothing without it.
     traffic: Traffic,
     /// The place in the traffic log of the radio frame being handled.
@@ -722,6 +727,7 @@ impl Core {
             up_since: None,
             losses: 0,
             battery: None,
+            clock: None,
             traffic,
             rx_seq: None,
             no_stats: false,
@@ -1021,12 +1027,17 @@ impl Core {
                 with_key(0x0D, &key)
             }
         };
+        let set_time = payload[0] == 0x06;
         let seq = self.log_to_radio(Origin::Panel, &payload);
         self.pending_queue.push_back(Queued {
             client_id: None,
             payload,
             seq,
         });
+        // Read the clock back, set or refused, for the panel to show it.
+        if set_time {
+            self.pending_queue.push_back(Queued::internal(vec![0x05]));
+        }
         if self.in_flight.is_none() {
             let _ = self.advance_queue_sync();
         }
@@ -1075,11 +1086,11 @@ impl Core {
         self.traffic.delivered(self.rx_seq, || delivery);
     }
 
-    /// Ask the radio its battery and stats, for the panel's health view
-    /// and the MQTT status; the answers make a sample (see
+    /// Ask the radio its clock, battery and stats, for the panel's health
+    /// view and the MQTT status; the battery and stats make a sample (see
     /// `on_health_answered`).
     async fn poll_health(&mut self) {
-        let polling = |payload: &[u8]| matches!(payload.first(), Some(0x14 | 0x38));
+        let polling = |payload: &[u8]| matches!(payload.first(), Some(0x05 | 0x14 | 0x38));
         let pending = self
             .in_flight
             .as_ref()
@@ -1092,6 +1103,7 @@ impl Core {
             return;
         }
         self.traffic.begin_sample();
+        self.enqueue_or_dispatch(None, vec![0x05], None).await;
         self.enqueue_or_dispatch(None, vec![0x14], None).await;
         if !self.no_stats {
             for kind in 0..3 {
@@ -1142,6 +1154,7 @@ impl Core {
             self_info: self.self_info_raw.as_deref().and_then(SelfInfo::parse),
             device_info: self.device_info_raw.as_deref().and_then(DeviceInfo::parse),
             battery: self.battery,
+            clock: self.clock,
             stats: self.stats.clone(),
             in_flight: self.in_flight.as_ref().map(|f| name(f.cmd_code())),
             waiting: self.pending_queue.len(),
@@ -1586,6 +1599,10 @@ impl Core {
             self.pending_queue
                 .push_back(Queued::internal(vec![0x1F, idx]));
         }
+        // Its clock, for the panel, now rather than at the first poll.
+        if self.config.poll_health {
+            self.pending_queue.push_back(Queued::internal(vec![0x05]));
+        }
         // Kick off the first entry if the radio is idle.
         if self.in_flight.is_none() {
             let _ = self.advance_queue_sync();
@@ -1951,6 +1968,15 @@ impl Core {
         let err = reply.get(1).copied().unwrap_or(0);
         // REMOVE_CONTACT only fails with ERR_CODE_NOT_FOUND (2): the radio
         // doesn't hold that contact, while our copy may outlive it.
+        // SET_DEVICE_TIME is refused when it would put the clock back: the
+        // firmware only moves it forward.
+        if done.payload[0] == 0x06 {
+            tracing::warn!(
+                client = ?done.origin,
+                err,
+                "radio refused the time: it only moves its clock forward"
+            );
+        }
         if done.payload[0] == 0x0F && done.payload.len() >= 33 {
             tracing::warn!(
                 client = ?done.origin,
@@ -2826,6 +2852,11 @@ impl Core {
                 let _ = self.state.kv_set("device_info_raw", &blob).await;
                 self.extract_max_channels(&blob);
                 self.device_info_raw = Some(blob);
+                self.emit(Event::Radio);
+            }
+            0x09 if payload.len() >= 5 => {
+                let time = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                self.clock = Some((chrono::Utc::now().timestamp(), time));
                 self.emit(Event::Radio);
             }
             0x0C => {

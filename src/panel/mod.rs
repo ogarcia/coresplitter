@@ -324,6 +324,7 @@ mod tests {
                             self_info: crate::protocol::info::SelfInfo::parse(&self_info()),
                             device_info: None,
                             battery: None,
+                            clock: Some((1_700_000_100, 1_699_999_940)),
                             stats: crate::core::KeptStats::default(),
                             in_flight: Some("GET_CONTACTS".into()),
                             waiting: 1,
@@ -439,6 +440,9 @@ mod tests {
         assert_eq!(radio["self"]["name"], "Base");
         assert_eq!(radio["self"]["frequency"], 869.618);
         assert_eq!(radio["queue"]["in_flight"], "GET_CONTACTS");
+        // 160 s behind the splitter.
+        assert_eq!(radio["clock"]["ahead"], -160);
+        assert_eq!(radio["clock"]["time"], 1_699_999_940);
     }
 
     #[tokio::test]

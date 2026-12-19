@@ -100,6 +100,38 @@ function clock(unix) {
   return today ? time : `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
 }
 
+// The radio's clock, as it goes now, in minutes: the time if it is less
+// than a day off (and the day, if not today), the day alone if it is more.
+function radioTime() {
+  const d = new Date((now() + radio.clock.ahead) * 1000), today = new Date();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const year = d.getFullYear() === today.getFullYear() ? {} : { year: "numeric" };
+  const day = d.toLocaleDateString([], { day: "numeric", month: "short", ...year });
+  if (Math.abs(radio.clock.ahead) >= 86400) return day;
+  return d.toDateString() === today.toDateString() ? time : `${day} ${time}`;
+}
+
+// How far off: the two largest units at most.
+function offBy(far) {
+  if (far < 60) return `${far}s`;
+  if (far < 3600) return `${Math.round(far / 60)}m`;
+  if (far < 86400) return duration(far).replace(/ 0m$/, "");
+  return `${Math.round(far / 86400)}d`;
+}
+
+// How far the radio's clock is from the splitter's, on one line. To set
+// it, the clock command (t).
+function radioClock() {
+  const c = radio.clock;
+  if (!c) return el("span", { className: "clock-line dim" }, "not read yet");
+  const told = `Read ${ago(c.at)}`;
+  const off = c.ahead, far = Math.abs(off);
+  const said = far <= 2 ? el("span", { className: "ok" }, "in step")
+    : el("span", { className: far < 60 ? "dim" : "warn" }, `${offBy(far)} ${off > 0 ? "ahead" : "behind"}`);
+  return el("span", { className: "clock-line", title: far <= 2 ? told : `${told}. To set it, t` },
+    el("span", { id: "rd-clock" }, radioTime()), " · ", said);
+}
+
 function duration(secs) {
   const d = Math.floor(secs / 86400), h = Math.floor(secs / 3600) % 24, m = Math.floor(secs / 60) % 60;
   if (d) return `${d}d ${h}h`;
@@ -674,6 +706,7 @@ function drawRadio() {
     ["link", [el("span", { className: tone }, label), radio.up_since ? ` since ${hm(radio.up_since)}` : "",
       el("span", { className: "dim" }, ` · ${radio.backend}`),
       radio.losses ? el("span", { className: "warn" }, ` · ${radio.losses === 1 ? "lost once" : `lost ${radio.losses} times`}`) : ""]],
+    ["clock", radioClock()],
     radio.state === "waiting" ? ["why", el("span", { className: "bad" }, radio.last_error || "—")] : null,
     radio.state === "waiting" && radio.next_attempt ? ["next try", inSecs(radio.next_attempt)] : null,
     ["lora", me ? lora(me) : "—"],
@@ -2156,7 +2189,9 @@ async function loadMqtt() {
 
 const DOINGS = {
   resync: () => act("POST", "/radio/resync", "reading its contacts and channels again"),
-  time: () => act("POST", "/radio/time", "its clock is set"),
+  time: () => act("POST", "/radio/time", radio?.clock?.ahead > 2
+    ? "time sent, but MeshCore only moves its clock forward: it stays ahead"
+    : "the splitter's time sent; its clock is read back"),
   advert: () => act("POST", "/radio/advert", "advert sent to the nodes that hear it straight"),
   flood: () => confirm("Send a flood advert? Every repeater that hears it passes it on: the whole mesh hears of this node.") &&
     act("POST", "/radio/advert?flood=true", "flood advert sent"),
@@ -2471,6 +2506,10 @@ function live() {
 
 show(location.hash.slice(1));
 live();
+// The radio's clock goes on between reads.
+setInterval(() => {
+  if (current === "radio" && radio?.clock && $("rd-clock")) $("rd-clock").textContent = radioTime();
+}, 1000);
 // Relative times ("3m ago") get old: draw again now and then.
 setInterval(() => {
   refresh("radio");
