@@ -1312,6 +1312,44 @@ async def test_remove_contact(proxy_port):
     await c.close()
 
 
+async def test_contact_put_back(proxy_port):
+    log.info("--- Test 10b: A message to a contact only in the cache ---")
+    c = await connect_client(port=proxy_port)
+    if not await c.appstart():
+        fail("SELF_INFO failed")
+        await c.close()
+        return
+
+    # Test 10 took Alpha from the radio behind the proxy's back and the
+    # cache kept it (as when the radio overwrites it for a new one): the
+    # app lists it and writes to it, and the proxy puts it back to send it.
+    if not await c.send_msg(ALPHA_KEY[:6], "Put back"):
+        fail("SEND_MSG to a contact only in the cache did not return MSG_SENT")
+        await c.close()
+        return
+    ok("SEND_MSG to a contact only in the cache → MSG_SENT")
+
+    await c.send(b"\x1e" + ALPHA_KEY)
+    reply = None
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5:
+        p = await c.recv(1)
+        if p and p[0] in (0x01, 0x03):
+            reply = p
+            break
+    if reply and reply[0] == 0x03 and reply[1:33] == ALPHA_KEY:
+        ok("the contact is on the radio again")
+    else:
+        fail(f"contact not back on the radio: {reply.hex() if reply else None}")
+
+    # Unknown to the cache too: the radio's refusal goes to the app.
+    if await c.send_msg(SLOW_KEY[:6], "Nobody"):
+        fail("SEND_MSG to an unknown contact was sent")
+    else:
+        ok("SEND_MSG to a contact unknown to the cache → refused")
+    await c.close()
+
+
 async def test_rejected_send_not_echoed(proxy_port):
     log.info("--- Test 13: Rejected send is not echoed ---")
     c1 = await connect_client(port=proxy_port)
@@ -1687,6 +1725,7 @@ async def main():
     await test_get_msg_fans_out(proxy_port)
     await test_queued_get_msg_served(proxy_port)
     await test_remove_contact(proxy_port)
+    await test_contact_put_back(proxy_port)
     await test_contacts_served_verbatim(proxy_port)
     await test_update_contact_refreshes_cache(proxy_port)
     await test_rejected_send_not_echoed(proxy_port)

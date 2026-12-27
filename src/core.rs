@@ -246,6 +246,23 @@ fn is_reboot(payload: &[u8]) -> bool {
     payload.first() == Some(&0x13) && payload[1..].starts_with(b"reboot")
 }
 
+/// The contact a command is for, as much of its key as the command
+/// carries: the commands that need the contact on the radio, which the
+/// firmware refuses with ERR_CODE_NOT_FOUND when it doesn't hold it.
+fn contact_targeted(payload: &[u8]) -> Option<&[u8]> {
+    match payload[0] {
+        // SEND_TXT_MSG: [cmd, type, attempt, timestamp(4), prefix(6), text]
+        0x02 => payload.get(7..13),
+        // SHARE_CONTACT, SEND_LOGIN, SEND_STATUS_REQ, SEND_BINARY_REQ:
+        // [cmd, pubkey(32), ...]
+        0x10 | 0x1A | 0x1B | 0x32 => payload.get(1..33),
+        // SEND_TELEMETRY_REQ: [cmd, reserved(3), pubkey(32)]; without the
+        // key it asks the radio about itself.
+        0x27 => payload.get(4..36),
+        _ => None,
+    }
+}
+
 /// Map a command to the shape of the radio's reply, as written by the
 /// companion firmware (examples/companion_radio/MyMesh.cpp).
 fn awaiting_for(payload: &[u8]) -> Awaiting {
@@ -703,6 +720,9 @@ pub struct Core {
     // The radio handles one command at a time. We serialize: a single
     // request is in flight; further client commands wait in pending_queue.
     in_flight: Option<InFlight>,
+    /// The app whose command waits behind a contact put back on the radio
+    /// (see put_back_and_retry): its next reply settles it either way.
+    put_back: Option<ClientId>,
     pending_queue: VecDeque<Queued>,
     // Clients waiting for the (possibly much later) LoRa-delivery ACK
     // (0x82), keyed by the 4-byte expected_ack the radio handed back in
@@ -798,6 +818,7 @@ impl Core {
             client_channels: Arc::new(Mutex::new(HashMap::new())),
             radio_up_tx: watch::Sender::new(false),
             in_flight: None,
+            put_back: None,
             pending_queue: VecDeque::new(),
             pending_acks: HashMap::new(),
             recent_echoes: VecDeque::new(),
@@ -2132,6 +2153,18 @@ impl Core {
                 "radio refused the time: it only moves its clock forward"
             );
         }
+        // A contact put back for an app's command, refused: the radio is
+        // full and doesn't make room for it. The command goes on to be
+        // refused too.
+        if done.payload[0] == 0x09 && done.client_id.is_none() && done.payload.len() >= 132 {
+            let name = &done.payload[100..132];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(32);
+            tracing::warn!(
+                err,
+                contact = %String::from_utf8_lossy(&name[..end]),
+                "radio refused to take a contact back from the cache: remove one to make room"
+            );
+        }
         if done.payload[0] == 0x0F && done.payload.len() >= 33 {
             tracing::warn!(
                 client = ?done.origin,
@@ -2830,7 +2863,65 @@ impl Core {
 
     /// Match the response against the current in_flight request. Returns
     /// true if it was routed (whether or not it terminated the request).
+    /// A command for a contact the radio no longer holds but the cache
+    /// does, refused with ERR_CODE_NOT_FOUND: the apps list the cache, so
+    /// put the contact back on the radio (ADD_UPDATE_CONTACT, the frame as
+    /// the radio once sent it) and send the command again, ahead of the
+    /// queue. Once per command: the second refusal, as when the radio is
+    /// too full to take it back, goes to the app.
+    async fn put_back_and_retry(&mut self, code: u8, payload: &[u8]) -> bool {
+        if code != 0x01 || payload.get(1) != Some(&0x02) {
+            return false;
+        }
+        let Some(f) = self.in_flight.as_ref() else {
+            return false;
+        };
+        let Some(cid) = f.client_id else {
+            return false;
+        };
+        if self.put_back == Some(cid) {
+            return false;
+        }
+        let Some(target) = contact_targeted(&f.payload).map(<[u8]>::to_vec) else {
+            return false;
+        };
+        let Ok(contacts) = self.state.get_contacts().await else {
+            return false;
+        };
+        let Some(contact) = contacts
+            .into_iter()
+            .find(|c| c.public_key.len() == 32 && c.public_key.starts_with(&target))
+        else {
+            return false;
+        };
+        let mut add = match &contact.raw {
+            Some(raw) if raw.len() >= CONTACT_FRAME_LEN => raw[..CONTACT_FRAME_LEN].to_vec(),
+            _ => synthesize_contact_frame(&contact),
+        };
+        add[0] = 0x09;
+
+        let done = self.in_flight.take().expect("checked Some above");
+        tracing::info!(
+            client = ?done.origin,
+            contact = %contact.name,
+            "contact only in the cache: put back on the radio, the command sent again"
+        );
+        self.delivered_to(Delivery::Splitter);
+        self.put_back = Some(cid);
+        self.pending_queue.push_front(Queued {
+            client_id: Some(cid),
+            payload: done.payload,
+            seq: done.seq,
+        });
+        self.pending_queue.push_front(Queued::internal(add));
+        self.advance_queue().await;
+        true
+    }
+
     async fn try_route_to_in_flight(&mut self, code: u8, payload: &[u8]) -> bool {
+        if self.put_back_and_retry(code, payload).await {
+            return true;
+        }
         let Some(in_flight) = self.in_flight.as_ref() else {
             return false;
         };
@@ -2890,6 +2981,9 @@ impl Core {
 
         if is_terminator {
             let done = self.in_flight.take().expect("checked Some above");
+            if done.client_id.is_some() && self.put_back == done.client_id {
+                self.put_back = None;
+            }
             // An internal poll that got a message: there may be more, so ask
             // again until the radio says NO_MORE_MSGS. Ahead of the queue, so
             // each message is stored before anything else is sent.

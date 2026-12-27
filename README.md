@@ -265,6 +265,14 @@ with an incremental vacuum.
   sync *and* the radio hasn't reported it for that many days. In that
   mode the maintenance pass also triggers a full sync, so that "last
   sync" stays recent on long-running proxies.
+  Apps list the cache, so they may write to a contact the radio no
+  longer holds (it overwrote it for a new one, or lost it). When the
+  radio refuses a message, login, status, telemetry or binary request
+  or a share for that reason (NOT_FOUND), the proxy puts the contact
+  back from the cache (ADD_UPDATE_CONTACT, the frame as the radio last
+  sent it) and sends the command again. A radio that is full and not
+  set to overwrite the oldest refuses it, and so the command: the log
+  says to make room.
 - **Hourly figures** (panel builds only), behind the panel's charts, go
   after `CORESPLITTER_STATS_RETENTION_DAYS`.
 
@@ -510,6 +518,7 @@ for the run and cleaned up after it.
 | 9 | GET_MSG reply reaches all | Two clients; one polls via GET_MSG, the other gets the same frame through its own GET_MSG, never unasked |
 | 10 | REMOVE_CONTACT purges cache | Removes a contact; the next cached GET_CONTACTS no longer lists it. One another app already removed from the radio (the radio answers ERROR) stays in the cache |
 | 11 | Cached GET_CONTACTS mirrors radio | Cached CONTACT frames keep flags, path and lastmod; the `since` filter, START count and END lastmod follow the firmware |
+| 10b | A contact only in the cache is put back | A message to the contact test 10 took from the radio is sent: the proxy puts it back first. One unknown to the cache too is refused |
 | 12 | ADD_UPDATE_CONTACT refreshes cache | After the radio accepts a contact update, the cached list shows its new name, path and lastmod |
 | 13 | Rejected send not echoed | SEND_CHAN_MSG to a slot past the radio's channels gets ERROR and no echo reaches the other client |
 | 14 | Missed messages replayed | A client that was offline gets the message it missed through GET_MSG on reconnect, and only once |
