@@ -1242,7 +1242,7 @@ pub struct History {
 }
 
 fn mean(sum: f64, n: i64) -> Option<f64> {
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 /// Traffic, battery, airtime and noise, an hour at a time as the splitter
