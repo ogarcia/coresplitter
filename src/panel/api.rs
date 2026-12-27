@@ -209,7 +209,57 @@ pub struct Radio {
     /// Its clock as last read: on connecting, every two minutes and after
     /// it is set.
     clock: Option<RadioClock>,
+    /// How it takes new contacts, and its room for them.
+    contacts: RadioContacts,
     queue: RadioQueue,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RadioContacts {
+    /// The contacts it holds, as read when it connected and kept since by
+    /// what it tells; `null` before that read.
+    on_radio: Option<usize>,
+    /// How it adds the nodes it hears (AUTOADD_CONFIG), once read; `null`
+    /// too on a firmware without it, see `autoadd_unknown`.
+    autoadd: Option<Autoadd>,
+    /// The firmware does not say how it adds them: one from before the
+    /// setting, which never drops a contact to make room.
+    autoadd_unknown: bool,
+    /// Full: it said so (CONTACTS_FULL) and has not had room since.
+    full: Option<ContactsFull>,
+    /// The contacts it dropped to make room for new ones, the last day's,
+    /// oldest first.
+    replaced: Vec<ContactReplaced>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Autoadd {
+    /// When full, a new node takes the place of the contact changed
+    /// longest ago, never a favourite.
+    overwrite_oldest: bool,
+    /// With contacts added by hand, the kinds still added by themselves.
+    chat: bool,
+    repeater: bool,
+    room: bool,
+    sensor: bool,
+    /// A node is added only if heard over fewer hops than this; 0 for any.
+    max_hops: u8,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ContactsFull {
+    /// Unix time it first said so.
+    since: i64,
+    /// The new nodes it left out since.
+    left_out: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ContactReplaced {
+    /// Unix time it was dropped.
+    at: i64,
+    /// Its public key, in hex.
+    public_key: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -261,6 +311,31 @@ async fn radio(State(state): State<AppState>) -> Result<Json<Radio>, ApiError> {
             time,
             ahead: i64::from(time) - at,
         }),
+        contacts: RadioContacts {
+            on_radio: view.room.held.as_ref().map(std::collections::HashSet::len),
+            autoadd: view.room.autoadd.map(|(flags, max_hops)| Autoadd {
+                overwrite_oldest: flags & 0x01 != 0,
+                chat: flags & 0x02 != 0,
+                repeater: flags & 0x04 != 0,
+                room: flags & 0x08 != 0,
+                sensor: flags & 0x10 != 0,
+                max_hops,
+            }),
+            autoadd_unknown: view.room.no_autoadd,
+            full: view.room.full.map(|(since, out)| ContactsFull {
+                since,
+                left_out: out.len(),
+            }),
+            replaced: view
+                .room
+                .replaced
+                .iter()
+                .map(|(at, key)| ContactReplaced {
+                    at: *at,
+                    public_key: hex::encode(key),
+                })
+                .collect(),
+        },
         queue: RadioQueue {
             in_flight: view.in_flight,
             waiting: view.waiting,

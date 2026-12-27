@@ -610,6 +610,52 @@ const PARTS = ["node", "device", "stats"];
 let radioPart = kept.get("radio-part");
 if (!PARTS.includes(radioPart)) radioPart = "node";
 
+// --- The radio's room for contacts ---
+
+// How many contacts it holds, of how many: its own count once read.
+function heldSaid() {
+  const n = radio?.contacts?.on_radio ?? contacts.size, dev = radio?.device;
+  return dev ? `${n} of ${dev.max_contacts}` : String(n);
+}
+
+// Who it dropped to make room, the last few, newest first.
+function replacedSaid(list) {
+  const last = list.slice(-5).reverse().map((x) => `${contacts.get(x.public_key)?.name || shortKey(x.public_key)} at ${hm(x.at)}`);
+  return `Dropped to make room for new ones, the last day: ${last.join(", ")}${list.length > 5 ? "…" : ""}`;
+}
+
+// Its contacts on one line: how many, and whether it is full, left out
+// whom, or made room.
+function roomSaid() {
+  const r = radio?.contacts;
+  if (r?.full) {
+    return el("span", { className: "one-line", title: `Full since ${hm(r.full.since)}: the nodes heard for the first time are not added, ` +
+      `${plural(r.full.left_out, "node")} left out since. Remove contacts${r.autoadd ? ", or have it overwrite the oldest" : ""}.` },
+      heldSaid(), " · ", el("span", { className: "warn" }, `full, ${r.full.left_out} left out`));
+  }
+  if (r?.replaced?.length) {
+    return el("span", { className: "one-line", title: replacedSaid(r.replaced) },
+      heldSaid(), " · ", el("span", { className: "dim" }, `${r.replaced.length} replaced`));
+  }
+  return heldSaid();
+}
+
+// How it adds the nodes it hears, as a card's rows.
+function newContactsRows(me) {
+  const r = radio?.contacts, a = r?.autoadd;
+  const kinds = a ? ["chat", "repeater", "room", "sensor"].filter((k) => a[k]) : [];
+  const hops = (h) => (h === 0 ? "any" : h === 1 ? "heard straight only" : `up to ${h - 1}`);
+  return [
+    ["added", me.manual_add_contacts ? "by hand" : "on their own, when heard", "Whether an advert heard adds its node to the contacts"],
+    me.manual_add_contacts && a ? ["on their own anyway", kinds.length ? kinds.join(", ") : "none", "The kinds still added when heard, with contacts added by hand"] : null,
+    a ? ["hops away", hops(a.max_hops), "How far a node may be heard from to be added"] : null,
+    ["when full", a ? (a.overwrite_oldest ? "the oldest goes, never a favourite" : "no new ones")
+      : r?.autoadd_unknown ? "no new ones: firmware without the setting" : "—",
+      "What it does with a new node once its contacts are full"],
+    ["now", roomSaid()],
+  ].filter(Boolean);
+}
+
 // What it says of itself, as cards of rows: [label, value, help].
 function partCards(part) {
   const me = radio?.self, dev = radio?.device, s = lastOf(health?.samples);
@@ -631,12 +677,12 @@ function partCards(part) {
         ["tx power", `${me.tx_power} dBm`, `Of ${me.max_tx_power} dBm at most`], ["tx power, most", `${me.max_tx_power} dBm`],
       ] },
       { title: "behaviour", id: "SELF_INFO", rows: [
-        ["contacts added", me.manual_add_contacts ? "by hand" : "on their own, when heard", "Whether an advert heard adds its node to the contacts"],
         ["extra acks", String(me.multi_acks), "Acks sent again for each message received"],
         ["telemetry: base", telemetry(me.telemetry_base)],
         ["telemetry: position", telemetry(me.telemetry_location)],
         ["telemetry: sensors", telemetry(me.telemetry_environment)],
       ] },
+      { title: "new contacts", id: "AUTOADD_CONFIG", rows: newContactsRows(me) },
     ];
   }
   if (part === "device") {
@@ -650,7 +696,7 @@ function partCards(part) {
         ["bluetooth pin", dev.ble_pin_set ? "set" : "not set"],
       ] },
       { title: "room", id: "DEVICE_INFO", rows: [
-        ["contacts", `${contacts.size} of ${dev.max_contacts}`], ["channels", `${channels.length} of ${dev.max_channels}`],
+        ["contacts", roomSaid()], ["channels", `${channels.length} of ${dev.max_channels}`],
         radio.battery ? ["storage", storage(radio.battery)] : null,
       ].filter(Boolean) },
     ];
@@ -680,7 +726,7 @@ function partCards(part) {
 // The gist of each part, said on top of it.
 const GISTS = {
   node: () => radio?.self && joined(KINDS[radio.self.node_type] || radio.self.node_type, lora(radio.self), `${radio.self.tx_power} dBm`,
-    radio.self.manual_add_contacts && "contacts by hand"),
+    radio.self.manual_add_contacts && "contacts by hand", radio.contacts?.full && el("span", { className: "warn" }, "contacts full")),
   device: () => radio?.device && joined(radio.device.model, radio.device.firmware, `${contacts.size} of ${radio.device.max_contacts} contacts`,
     radio.device.repeat && el("span", { className: "warn" }, "repeats")),
   stats: () => {
@@ -716,7 +762,7 @@ function drawRadio() {
     radio.state === "waiting" && radio.next_attempt ? ["next try", inSecs(radio.next_attempt)] : null,
     ["lora", loraRow(me)],
     ["tx power", me ? `${me.tx_power} dBm` : "—"],
-    ["contacts", dev ? `${contacts.size} of ${dev.max_contacts}` : String(contacts.size)],
+    ["contacts", roomSaid()],
     ["queue", radio.queue.in_flight ? joined(radio.queue.in_flight, `${radio.queue.waiting} waiting`) : radio.queue.waiting ? `${radio.queue.waiting} waiting` : "empty"],
   ]));
 
@@ -2418,7 +2464,9 @@ function drawStatus() {
   const hourAgo = now() - 3600;
   const kinds = Object.keys(KINDS).map((k) => [k, contactList.filter((c) => c.node_type === k).length]).filter(([, n]) => n);
   $("st-mesh").replaceChildren(...kv([
-    ["contacts", joined(dev ? `${contactList.length} of ${dev.max_contacts}` : String(contactList.length),
+    radio?.contacts?.full ? ["radio", el("span", { className: "warn", title: `Full since ${hm(radio.contacts.full.since)}: new nodes are not added` },
+      `contacts full, ${radio.contacts.full.left_out} left out`)] : null,
+    ["contacts", joined(heldSaid(),
       el("span", { className: "dim" }, kinds.map(([k, n]) => `${n} ${k}`).join(", ")))],
     ["last hour", `${contactList.filter((c) => c.last_advert > hourAgo).length} advertised`],
     ["channels", String(channels.length)],

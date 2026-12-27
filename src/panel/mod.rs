@@ -325,6 +325,20 @@ mod tests {
                             device_info: None,
                             battery: None,
                             clock: Some((1_700_000_100, 1_699_999_940)),
+                            room: crate::core::ContactsRoom {
+                                autoadd: Some((0b0_0101, 3)),
+                                held: Some(
+                                    (0..350u16)
+                                        .map(|n| {
+                                            let mut k = [0; 32];
+                                            k[..2].copy_from_slice(&n.to_le_bytes());
+                                            k
+                                        })
+                                        .collect(),
+                                ),
+                                full: Some((1_700_000_050, [[7; 32]].into())),
+                                ..Default::default()
+                            },
                             stats: crate::core::KeptStats::default(),
                             in_flight: Some("GET_CONTACTS".into()),
                             waiting: 1,
@@ -443,6 +457,14 @@ mod tests {
         // 160 s behind the splitter.
         assert_eq!(radio["clock"]["ahead"], -160);
         assert_eq!(radio["clock"]["time"], 1_699_999_940);
+        let contacts = &radio["contacts"];
+        assert_eq!(contacts["autoadd"]["overwrite_oldest"], true);
+        assert_eq!(contacts["autoadd"]["chat"], false);
+        assert_eq!(contacts["autoadd"]["repeater"], true);
+        assert_eq!(contacts["autoadd"]["max_hops"], 3);
+        assert_eq!(contacts["on_radio"], 350);
+        assert_eq!(contacts["full"]["left_out"], 1);
+        assert_eq!(contacts["replaced"], serde_json::json!([]));
     }
 
     #[tokio::test]

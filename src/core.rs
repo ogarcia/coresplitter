@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -447,6 +447,8 @@ pub struct RadioView {
     pub device_info: Option<DeviceInfo>,
     /// Its battery as last read, and when (unix time).
     pub battery: Option<(i64, Battery)>,
+    /// How it takes new contacts, and its room for them.
+    pub room: ContactsRoom,
     /// Its clock as last read: the splitter's unix time then, and the
     /// radio's.
     pub clock: Option<(i64, u32)>,
@@ -457,6 +459,89 @@ pub struct RadioView {
     pub in_flight: Option<String>,
     /// Commands waiting their turn: the apps' and the splitter's own.
     pub waiting: usize,
+}
+
+/// How the radio takes new contacts, and how much room it has for them.
+#[derive(Debug, Clone, Default)]
+pub struct ContactsRoom {
+    /// AUTOADD_CONFIG as last read: its flags (bit 0, overwrite the oldest
+    /// when full; bits 1 to 4, the kinds added by themselves when contacts
+    /// are added by hand: chat, repeater, room, sensor) and the hops a
+    /// node may be at most, 0 for any.
+    pub autoadd: Option<(u8, u8)>,
+    /// The radio refused GET_AUTOADD_CONFIG: a firmware from before it,
+    /// which never overwrites.
+    pub no_autoadd: bool,
+    /// The keys of the contacts it holds, as read at the last GET_CONTACTS
+    /// and kept since by what it pushes; `None` before that read.
+    pub held: Option<HashSet<[u8; 32]>>,
+    /// Since when it says it is full (CONTACTS_FULL), and the nodes it
+    /// left out since.
+    pub full: Option<(i64, HashSet<[u8; 32]>)>,
+    /// The contacts it dropped to make room (CONTACT_DELETED), the last
+    /// day's: when, and whose key.
+    pub replaced: VecDeque<(i64, [u8; 32])>,
+    /// The last node it said was new and not added (NEW_ADVERT): a
+    /// CONTACTS_FULL right after is about it.
+    pub(crate) not_added: Option<[u8; 32]>,
+}
+
+impl ContactsRoom {
+    const DAY: i64 = 86_400;
+
+    fn new_advert(&mut self, key: [u8; 32]) {
+        self.not_added = Some(key);
+    }
+
+    fn contacts_full(&mut self, now: i64) {
+        let (_, out) = self.full.get_or_insert_with(|| (now, HashSet::new()));
+        if let Some(key) = self.not_added.take() {
+            out.insert(key);
+        }
+    }
+
+    fn contact_deleted(&mut self, key: [u8; 32], now: i64) {
+        // Room was made: not full, whatever it said before.
+        self.full = None;
+        self.gone(&key);
+        self.replaced.push_back((now, key));
+        self.forget_old(now);
+    }
+
+    /// One it holds: read, or added or updated (ADVERT).
+    fn holds(&mut self, key: [u8; 32]) {
+        if let Some(held) = &mut self.held {
+            held.insert(key);
+        }
+    }
+
+    /// One it no longer holds.
+    fn gone(&mut self, key: &[u8; 32]) {
+        if let Some(held) = &mut self.held {
+            held.remove(key);
+        }
+    }
+
+    /// Not full while it holds fewer than it can: a contact removed, or
+    /// the radio read again.
+    fn check(&mut self, most: Option<u32>) {
+        let count = self.held.as_ref().map(HashSet::len);
+        if let (Some(count), Some(most)) = (count, most)
+            && count < most as usize
+        {
+            self.full = None;
+        }
+    }
+
+    fn forget_old(&mut self, now: i64) {
+        while self
+            .replaced
+            .front()
+            .is_some_and(|(at, _)| now - at > Self::DAY)
+        {
+            self.replaced.pop_front();
+        }
+    }
 }
 
 /// The radio's stats as last read, each part on its own.
@@ -654,6 +739,8 @@ pub struct Core {
     battery: Option<(i64, Battery)>,
     /// The radio's clock as it last told it (CURR_TIME), and when.
     clock: Option<(i64, u32)>,
+    /// How the radio takes new contacts, and its room for them.
+    room: ContactsRoom,
     /// What went through, for the panel; nothing without it.
     traffic: Traffic,
     /// The place in the traffic log of the radio frame being handled.
@@ -728,6 +815,7 @@ impl Core {
             losses: 0,
             battery: None,
             clock: None,
+            room: ContactsRoom::default(),
             traffic,
             rx_seq: None,
             no_stats: false,
@@ -1139,6 +1227,53 @@ impl Core {
         }
     }
 
+    /// What the radio pushes about its room for contacts: a new node not
+    /// added (NEW_ADVERT), full (CONTACTS_FULL), one dropped to make room
+    /// (CONTACT_DELETED).
+    fn watch_room(&mut self, code: u8, payload: &[u8]) {
+        let key = || <[u8; 32]>::try_from(payload.get(1..33)?).ok();
+        let now = chrono::Utc::now().timestamp();
+        match code {
+            // ADVERT: only of a contact it holds, added or updated.
+            0x80 => {
+                if let Some(key) = key() {
+                    let held = self.room.held.as_ref().map(HashSet::len);
+                    self.room.holds(key);
+                    if self.room.held.as_ref().map(HashSet::len) != held {
+                        self.emit(Event::Radio);
+                    }
+                }
+            }
+            0x8A => {
+                if let Some(key) = key() {
+                    self.room.new_advert(key);
+                }
+            }
+            0x90 => {
+                if self.room.full.is_none() {
+                    tracing::warn!("radio full: new contacts are left out");
+                }
+                self.room.contacts_full(now);
+                self.emit(Event::Radio);
+            }
+            0x8F => {
+                if let Some(key) = key() {
+                    self.room.contact_deleted(key, now);
+                    self.emit(Event::Radio);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The contacts the radio holds at most, as DEVICE_INFO says.
+    fn max_contacts(&self) -> Option<u32> {
+        self.device_info_raw
+            .as_deref()
+            .and_then(DeviceInfo::parse)
+            .and_then(|d| d.max_contacts)
+    }
+
     fn radio_view(&self) -> RadioView {
         let name = |code: u8| {
             crate::protocol::types::CommandCode::from_byte(code)
@@ -1155,6 +1290,11 @@ impl Core {
             device_info: self.device_info_raw.as_deref().and_then(DeviceInfo::parse),
             battery: self.battery,
             clock: self.clock,
+            room: {
+                let mut room = self.room.clone();
+                room.forget_old(chrono::Utc::now().timestamp());
+                room
+            },
             stats: self.stats.clone(),
             in_flight: self.in_flight.as_ref().map(|f| name(f.cmd_code())),
             waiting: self.pending_queue.len(),
@@ -1599,9 +1739,11 @@ impl Core {
             self.pending_queue
                 .push_back(Queued::internal(vec![0x1F, idx]));
         }
-        // Its clock, for the panel, now rather than at the first poll.
+        // Its clock and how it takes new contacts, for the panel, now
+        // rather than at the first poll.
         if self.config.poll_health {
             self.pending_queue.push_back(Queued::internal(vec![0x05]));
+            self.pending_queue.push_back(Queued::internal(vec![0x3B]));
         }
         // Kick off the first entry if the radio is idle.
         if self.in_flight.is_none() {
@@ -1930,7 +2072,16 @@ impl Core {
                 if let Err(e) = self.state.delete_contact(&payload[1..33]).await {
                     tracing::warn!(error = %e, "failed to delete cached contact");
                 }
+                if let Ok(key) = <[u8; 32]>::try_from(&payload[1..33]) {
+                    self.room.gone(&key);
+                }
+                self.room.check(self.max_contacts());
                 self.emit(Event::Contacts);
+                self.emit(Event::Radio);
+            }
+            // SET_AUTOADD_CONFIG: read it back, for the panel.
+            0x3A if self.config.poll_health => {
+                self.pending_queue.push_back(Queued::internal(vec![0x3B]));
             }
             // ADD_UPDATE_CONTACT, RESET_PATH: [cmd, pubkey(32), ...]
             0x09 | 0x0D if payload.len() >= 33 => self.queue_contact_refresh(&payload[1..33]),
@@ -1964,10 +2115,14 @@ impl Core {
 
     /// Log what a refused command leaves undone. The cache keeps what it
     /// had: the radio didn't change it either.
-    fn on_command_refused(&self, done: &InFlight, reply: &[u8]) {
+    fn on_command_refused(&mut self, done: &InFlight, reply: &[u8]) {
         let err = reply.get(1).copied().unwrap_or(0);
         // REMOVE_CONTACT only fails with ERR_CODE_NOT_FOUND (2): the radio
         // doesn't hold that contact, while our copy may outlive it.
+        // GET_AUTOADD_CONFIG refused: a firmware from before it.
+        if done.payload[0] == 0x3B && done.client_id.is_none() {
+            self.room.no_autoadd = true;
+        }
         // SET_DEVICE_TIME is refused when it would put the clock back: the
         // firmware only moves it forward.
         if done.payload[0] == 0x06 {
@@ -2646,6 +2801,7 @@ impl Core {
                     self.advance_queue().await;
                 }
             }
+            self.watch_room(resp_code, &payload);
             let _ = self.broadcast_tx.send(payload);
             self.delivered_to(Delivery::Everybody);
             if resp_code == 0x83 {
@@ -2810,6 +2966,9 @@ impl Core {
         match code {
             0x03 if payload.len() >= CONTACT_FRAME_LEN => {
                 let pk = payload[1..33].to_vec();
+                if let Ok(key) = <[u8; 32]>::try_from(&payload[1..33]) {
+                    self.room.holds(key);
+                }
                 let contact_type = payload[33] as i64;
                 let name_field = &payload[100..132];
                 let name_end = name_field.iter().position(|&b| b == 0).unwrap_or(32);
@@ -2852,6 +3011,25 @@ impl Core {
                 let _ = self.state.kv_set("device_info_raw", &blob).await;
                 self.extract_max_channels(&blob);
                 self.device_info_raw = Some(blob);
+                self.emit(Event::Radio);
+            }
+            // CONTACTS_START of a whole read (no since): what it holds is
+            // read afresh.
+            0x02 if self
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| f.payload.as_slice() == [0x04]) =>
+            {
+                self.room.held = Some(HashSet::new());
+            }
+            // END_OF_CONTACTS: all it holds, read.
+            0x04 => {
+                self.room.check(self.max_contacts());
+                self.emit(Event::Radio);
+            }
+            0x19 if payload.len() >= 2 => {
+                self.room.autoadd = Some((payload[1], payload.get(2).copied().unwrap_or(0)));
+                self.room.no_autoadd = false;
                 self.emit(Event::Radio);
             }
             0x09 if payload.len() >= 5 => {
@@ -3261,6 +3439,49 @@ mod tests {
         assert!(is_push_event(0x8F));
         assert!(!is_push_event(0x00));
         assert!(!is_push_event(0x12));
+    }
+
+    #[test]
+    fn the_room_for_contacts_follows_what_the_radio_pushes() {
+        let key = |n: u8| [n; 32];
+        let mut room = ContactsRoom::default();
+        // Before a read nothing is counted.
+        room.holds(key(1));
+        assert!(room.held.is_none());
+        room.held = Some(HashSet::new());
+        room.holds(key(1));
+        room.holds(key(2));
+        room.holds(key(2));
+        assert_eq!(room.held.as_ref().map(HashSet::len), Some(2));
+
+        // Full: what it said was new and not added is left out, once.
+        room.new_advert(key(9));
+        room.contacts_full(100);
+        room.new_advert(key(9));
+        room.contacts_full(150);
+        room.contacts_full(160);
+        let (since, out) = room.full.clone().unwrap();
+        assert_eq!((since, out.len()), (100, 1));
+        // Still as many as it holds at most: still full.
+        room.check(Some(2));
+        assert!(room.full.is_some());
+        // One removed: room again.
+        room.gone(&key(1));
+        room.check(Some(2));
+        assert!(room.full.is_none());
+
+        // Overwriting: not full, the dropped one counted for a day.
+        room.contacts_full(200);
+        room.contact_deleted(key(2), 300);
+        assert!(room.full.is_none());
+        assert_eq!(room.held.as_ref().map(HashSet::len), Some(0));
+        room.contact_deleted(key(3), 300 + ContactsRoom::DAY);
+        assert_eq!(room.replaced.len(), 2);
+        room.forget_old(301 + ContactsRoom::DAY);
+        assert_eq!(
+            room.replaced,
+            VecDeque::from([(300 + ContactsRoom::DAY, key(3))])
+        );
     }
 
     #[test]
