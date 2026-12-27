@@ -2086,6 +2086,18 @@ impl Core {
                 if let Err(e) = self.state.set_contacts_synced_at(done.sent_unix).await {
                     tracing::warn!(error = %e, "failed to record contacts sync time");
                 }
+                // The cache keeps what the radio drops (see put_back_and_retry):
+                // say so when the two differ, as after a wiped radio.
+                if let Some(held) = &self.room.held
+                    && let Ok(cached) = self.state.get_contacts().await
+                    && held.len() != cached.len()
+                {
+                    tracing::info!(
+                        "contacts: {} on the radio, {} in the cache; the rest go back to the radio when an app writes to them",
+                        held.len(),
+                        cached.len()
+                    );
+                }
             }
             // REMOVE_CONTACT: drop it from the cache too, otherwise the
             // next cached GET_CONTACTS would resurrect it.
